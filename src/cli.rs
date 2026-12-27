@@ -1,5 +1,6 @@
-//! The query commands and the MCP adapter are clients of the running service. They send one GET
-//! over HTTP/1.0 with the local credential and print the body the service answered.
+//! The query commands, the handover commands and the MCP adapter are clients of the running
+//! service. They send one request over HTTP/1.0 with the local credential and print the body the
+//! service answered.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -12,11 +13,14 @@ use crate::{auth, service};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Sends a GET for `route` with `params` to the running service. Returns the status and body.
-pub fn get(
+/// Sends a request for `route` with `params` to the running service, with `body` as JSON when
+/// there is one. Returns the status and body.
+pub fn request(
     state_dir: &Path,
+    method: &str,
     route: &str,
     params: &[(&str, String)],
+    body: Option<&Value>,
 ) -> Result<(u16, String), String> {
     let port = service::running_port(state_dir).ok_or("the service is not running")?;
     let token = auth::read_credential(state_dir).map_err(|error| error.to_string())?;
@@ -35,9 +39,18 @@ pub fn get(
         .set_read_timeout(Some(TIMEOUT))
         .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
         .map_err(|error| error.to_string())?;
-    let request = format!(
-        "GET {target} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\n\r\n"
+    let payload = body.map(Value::to_string).unwrap_or_default();
+    let mut request = format!(
+        "{method} {target} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\n"
     );
+    if body.is_some() {
+        request += &format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        );
+    }
+    request += "\r\n";
+    request += &payload;
     stream
         .write_all(request.as_bytes())
         .map_err(|error| error.to_string())?;
@@ -199,6 +212,99 @@ pub fn render(body: &str) -> String {
         );
     }
     out
+}
+
+/// The text form of a resume answer: the task line, then each list by name, then what was left out.
+pub fn render_resume(body: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return format!("{body}\n");
+    };
+    let task = value.get("task").cloned().unwrap_or(Value::Null);
+    let state = if task.get("closed").is_some() {
+        "closed"
+    } else {
+        "open"
+    };
+    let mut out = format!(
+        "{} ({}, {}, {} saves, last saved by {})\n",
+        text_of(&task, "title"),
+        text_of(&task, "id"),
+        state,
+        text_of(&task, "saves"),
+        text_of(&task, "by")
+    );
+    if let Some(index) = value.get("state").and_then(Value::as_str) {
+        out += &format!("the index is {index}, so this answer may be incomplete\n");
+    }
+    let plain = |name: &str| -> Vec<String> {
+        array(&value, name)
+            .iter()
+            .map(|item| item.as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    let by_text = |name: &str| -> Vec<String> {
+        array(&value, name)
+            .iter()
+            .map(|row| format!("{} ({})", text_of(row, "text"), text_of(row, "by")))
+            .collect()
+    };
+    let evidence = array(&value, "evidence")
+        .iter()
+        .map(evidence_line)
+        .collect();
+    let changed = array(&value, "changed")
+        .iter()
+        .map(|row| format!("{}  {}", text_of(row, "path"), text_of(row, "change")))
+        .collect();
+    let sections = [
+        ("pending", plain("pending")),
+        ("questions", plain("questions")),
+        ("decisions", by_text("decisions")),
+        ("evidence", evidence),
+        ("done", by_text("done")),
+        ("personal", plain("personal")),
+        ("changed", changed),
+    ];
+    for (name, lines) in sections {
+        if lines.is_empty() {
+            continue;
+        }
+        out += &format!("{name}:\n");
+        for line in lines {
+            out += &format!("  {line}\n");
+        }
+    }
+    let omitted: Vec<String> = value
+        .get("omitted")
+        .and_then(Value::as_object)
+        .map(|counts| {
+            counts
+                .iter()
+                .map(|(name, count)| format!("{count} {name}"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !omitted.is_empty() {
+        out += &format!("omitted: {}\n", omitted.join(", "));
+    }
+    out
+}
+
+/// One evidence line: where it is, its key, its handle, and whether it changed or is missing.
+fn evidence_line(row: &Value) -> String {
+    let mut parts = vec![text_of(row, "at")];
+    if row.get("key").is_some() {
+        parts.push(text_of(row, "key"));
+    }
+    if row.get("handle").is_some() {
+        parts.push(format!("handle {}", text_of(row, "handle")));
+    }
+    for flag in ["changed", "missing"] {
+        if row.get(flag).is_some() {
+            parts.push(flag.to_string());
+        }
+    }
+    parts.join("  ")
 }
 
 fn array<'a>(value: &'a Value, name: &str) -> &'a [Value] {

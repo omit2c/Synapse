@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
+use serde_json::{json, Value};
 use synapse::graph::IndexStatus;
 use synapse::registry::Registry;
-use synapse::{auth, cli, mcp, service};
+use synapse::{auth, cli, mcp, memory, service};
 
 #[derive(Parser)]
 #[command(
@@ -91,6 +92,100 @@ enum Command {
     },
     /// Run the MCP stdio adapter. It forwards to the running service.
     Mcp,
+    /// Save where a task stands, so another client can resume it. Prints the task id.
+    Save {
+        /// The task to add to. Without it a new task starts and needs a title.
+        #[arg(long)]
+        task: Option<String>,
+        /// One line of up to 200 characters. Replaces the title of --task.
+        #[arg(long)]
+        title: Option<String>,
+        /// Work that is finished. Repeatable.
+        #[arg(long)]
+        done: Vec<String>,
+        /// Work still to do. Repeatable.
+        #[arg(long)]
+        pending: Vec<String>,
+        /// An open question. Repeatable.
+        #[arg(long = "question")]
+        questions: Vec<String>,
+        /// A decision taken, with the reason. Repeatable.
+        #[arg(long = "decision")]
+        decisions: Vec<String>,
+        /// A handle from an earlier answer, a fact key, or path:start-end. Repeatable.
+        #[arg(long)]
+        evidence: Vec<String>,
+        /// Who saves, shown on the save.
+        #[arg(long, default_value = "cli")]
+        by: String,
+        /// Close the task. A save without it reopens a closed task.
+        #[arg(long)]
+        close: bool,
+        /// Absolute path inside the checkout. Defaults to the current directory.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Workspace to use when the path is registered in several.
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Print the answer body as the service sent it.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a task back as its latest save left it, with what changed in the code since.
+    Resume {
+        /// The task id that save printed.
+        task: String,
+        /// Absolute path inside the checkout. Defaults to the current directory.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Workspace to use when the path is registered in several.
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Token budget, 1 to 20000. Defaults to 1500.
+        #[arg(long)]
+        budget: Option<u64>,
+        /// Print the answer body as the service sent it.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List every task with its state, saves, title and checkout. Newest save first.
+    Tasks,
+    /// Delete a task and everything saved with it.
+    Forget {
+        /// The task id.
+        task: String,
+    },
+    /// Keep private notes, and let a task show them when it is resumed.
+    Personal {
+        #[command(subcommand)]
+        command: PersonalCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PersonalCommand {
+    /// Add a private note and print its id.
+    Add {
+        /// Up to 1000 characters.
+        text: String,
+    },
+    /// List the private notes with their ids.
+    List,
+    /// Delete a private note.
+    Forget {
+        /// The note id.
+        id: String,
+    },
+    /// Let a task show the private notes when it is resumed.
+    Share {
+        /// The task id.
+        task: String,
+    },
+    /// Stop a task from showing the private notes.
+    Unshare {
+        /// The task id.
+        task: String,
+    },
 }
 
 #[derive(Args)]
@@ -200,7 +295,132 @@ fn run(cli: Cli) -> Result<(), String> {
             ask(&state_dir, "/api/expand", &params, json)
         }
         Command::Mcp => mcp::run(&state_dir),
+        Command::Save {
+            task,
+            title,
+            done,
+            pending,
+            questions,
+            decisions,
+            evidence,
+            by,
+            close,
+            path,
+            workspace,
+            json,
+        } => {
+            let mut body = json!({
+                "path": checkout_path(path.as_ref())?,
+                "by": by,
+                "close": close,
+                "done": done,
+                "pending": pending,
+                "questions": questions,
+                "decisions": decisions,
+                "evidence": evidence,
+            });
+            if let Some(task) = task {
+                body["task"] = json!(task);
+            }
+            if let Some(title) = title {
+                body["title"] = json!(title);
+            }
+            if let Some(workspace) = workspace {
+                body["workspace"] = json!(workspace);
+            }
+            let answer = call(&state_dir, "POST", "/api/save", &[], Some(&body))?;
+            if json {
+                println!("{answer}");
+            } else {
+                let saved: Value =
+                    serde_json::from_str(&answer).map_err(|error| error.to_string())?;
+                let id = saved["task"].as_str().unwrap_or_default();
+                println!("saved {id}, resume with: synapse resume {id}");
+            }
+            Ok(())
+        }
+        Command::Resume {
+            task,
+            path,
+            workspace,
+            budget,
+            json,
+        } => {
+            let mut params = vec![("task", task), ("path", checkout_path(path.as_ref())?)];
+            if let Some(workspace) = workspace {
+                params.push(("workspace", workspace));
+            }
+            if let Some(budget) = budget {
+                params.push(("budget", budget.to_string()));
+            }
+            let answer = call(&state_dir, "GET", "/api/resume", &params, None)?;
+            if json {
+                println!("{answer}");
+            } else {
+                print!("{}", cli::render_resume(&answer));
+            }
+            Ok(())
+        }
+        Command::Tasks => {
+            let registry = open(&state_dir)?;
+            for task in registry.tasks().map_err(|error| error.to_string())? {
+                let state = if task.closed { "closed" } else { "open" };
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    task.id, state, task.saves, task.title, task.root
+                );
+            }
+            Ok(())
+        }
+        Command::Forget { task } => {
+            let registry = open(&state_dir)?;
+            if !registry
+                .forget_task(&task)
+                .map_err(|error| error.to_string())?
+            {
+                return Err("no such task".to_string());
+            }
+            println!("forgot {task}");
+            Ok(())
+        }
+        Command::Personal { command } => personal(&state_dir, command),
     }
+}
+
+fn personal(state_dir: &Path, command: PersonalCommand) -> Result<(), String> {
+    let registry = open(state_dir)?;
+    let failed = |error: rusqlite::Error| error.to_string();
+    match command {
+        PersonalCommand::Add { text } => {
+            let note = memory::note(&text).ok_or("a note is 1 to 1000 characters")?;
+            println!("{}", registry.add_personal(&note).map_err(failed)?);
+        }
+        PersonalCommand::List => {
+            for (id, body) in registry.personal_notes().map_err(failed)? {
+                println!("{id}\t{body}");
+            }
+        }
+        PersonalCommand::Forget { id } => {
+            if !registry.forget_personal(&id).map_err(failed)? {
+                return Err("no such note".to_string());
+            }
+            println!("forgot {id}");
+        }
+        PersonalCommand::Share { task } => share(&registry, &task, true)?,
+        PersonalCommand::Unshare { task } => share(&registry, &task, false)?,
+    }
+    Ok(())
+}
+
+fn share(registry: &Registry, task: &str, shared: bool) -> Result<(), String> {
+    if !registry
+        .share_personal(task, shared)
+        .map_err(|error| error.to_string())?
+    {
+        return Err("no such task".to_string());
+    }
+    println!("{} {task}", if shared { "shared" } else { "unshared" });
+    Ok(())
 }
 
 fn with_depth(
@@ -219,13 +439,7 @@ fn shared_params(
     shared: &Shared,
     mut params: Vec<(&'static str, String)>,
 ) -> Result<Vec<(&'static str, String)>, String> {
-    let path = match &shared.path {
-        Some(path) => std::env::current_dir()
-            .map_err(|error| error.to_string())?
-            .join(path),
-        None => std::env::current_dir().map_err(|error| error.to_string())?,
-    };
-    params.push(("path", path.to_string_lossy().into_owned()));
+    params.push(("path", checkout_path(shared.path.as_ref())?));
     if let Some(workspace) = &shared.workspace {
         params.push(("workspace", workspace.clone()));
     }
@@ -240,16 +454,39 @@ fn shared_params(
 
 /// Asks the service and prints the answer, or fails with the reason it gave.
 fn ask(state_dir: &Path, route: &str, params: &[(&str, String)], json: bool) -> Result<(), String> {
-    let (status, body) = cli::get(state_dir, route, params)?;
-    if status != 200 {
-        return Err(cli::answer_error(status, &body));
-    }
+    let body = call(state_dir, "GET", route, params, None)?;
     if json {
         println!("{body}");
     } else {
         print!("{}", cli::render(&body));
     }
     Ok(())
+}
+
+/// Sends a request to the service. A status other than 200 fails with the reason it gave.
+fn call(
+    state_dir: &Path,
+    method: &str,
+    route: &str,
+    params: &[(&str, String)],
+    body: Option<&Value>,
+) -> Result<String, String> {
+    let (status, answer) = cli::request(state_dir, method, route, params, body)?;
+    if status != 200 {
+        return Err(cli::answer_error(status, &answer));
+    }
+    Ok(answer)
+}
+
+/// The absolute path of a `--path` argument, or of the current directory.
+fn checkout_path(path: Option<&PathBuf>) -> Result<String, String> {
+    let here = std::env::current_dir().map_err(|error| error.to_string())?;
+    Ok(match path {
+        Some(path) => here.join(path),
+        None => here,
+    }
+    .to_string_lossy()
+    .into_owned())
 }
 
 fn open(state_dir: &Path) -> Result<Registry, String> {

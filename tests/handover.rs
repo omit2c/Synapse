@@ -2,10 +2,10 @@
 //! Each test starts the real binary on a scratch state directory and a copy of `fixtures/shop`.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -591,6 +591,8 @@ fn bad_saves_are_refused_and_store_nothing() {
     let answer = body_of(&resume(&shop.service, &[("task", &task), ("path", &root)]));
     assert_eq!(answer["task"]["saves"], 1, "{answer}");
     assert_eq!(answer["task"]["title"], "Limits", "{answer}");
+    // The refused save with a new title did not start a task either.
+    assert_eq!(cli_ok(&shop.state, &["tasks"]).lines().count(), 1);
 }
 
 #[test]
@@ -622,4 +624,375 @@ fn a_small_budget_cuts_from_the_end_and_an_impossible_one_says_what_it_needs() {
     assert_eq!(tiny.status, 422, "{}", tiny.body);
     let needed: Value = serde_json::from_str(&tiny.body).unwrap();
     assert!(needed["needed"].as_u64().unwrap() > 5, "{}", tiny.body);
+}
+
+// ---------------------------------------------------------------------------------------------
+// MCP, the CLI and the direct commands
+
+/// The MCP adapter as a child process, one request at a time over stdin and stdout.
+struct Mcp {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Mcp {
+    /// A client that has said who it is in `initialize`.
+    fn client(state: &Path, name: &str) -> Mcp {
+        let mut child = Command::new(BIN)
+            .arg("--state-dir")
+            .arg(state)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut mcp = Mcp {
+            child,
+            stdin,
+            stdout,
+        };
+        let reply = mcp.request(
+            0,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "clientInfo": {"name": name}}),
+        );
+        assert_eq!(reply["result"]["serverInfo"]["name"], "synapse");
+        mcp
+    }
+
+    fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
+        writeln!(
+            self.stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+        )
+        .unwrap();
+        self.stdin.flush().unwrap();
+        let mut reply = String::new();
+        self.stdout.read_line(&mut reply).unwrap();
+        serde_json::from_str(&reply).expect("a JSON-RPC line on stdout")
+    }
+
+    /// The text of a successful tool call, parsed as JSON.
+    fn tool(&mut self, id: u64, name: &str, arguments: Value) -> Value {
+        let reply = self.request(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        );
+        assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn tool_text(&mut self, id: u64, name: &str, arguments: Value) -> String {
+        let reply = self.request(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        );
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn a_save_over_mcp_resumes_for_another_client_with_what_changed() {
+    let shop = setup("handoff");
+    let root = shop.root.to_str().unwrap().to_string();
+    let found = ok_json(
+        &shop.service,
+        "/api/find",
+        &[("q", "submitOrder"), ("path", &root)],
+    );
+    let handle = first_handle(&found, "ts:orders/submitOrder#submitOrder");
+
+    let mut codex = Mcp::client(&shop.state, "codex-test");
+    let saved = codex.tool(
+        1,
+        "save",
+        json!({
+            "path": root,
+            "title": "Validate the cart total",
+            "done": ["read the order flow"],
+            "pending": ["write the total check"],
+            "questions": ["round before or after tax?"],
+            "decisions": ["the total is computed on the server"],
+            "evidence": [handle, "orders/index.ts:1-1"],
+        }),
+    );
+    let task = saved["task"].as_str().unwrap().to_string();
+
+    let file = shop.root.join("orders/submitOrder.ts");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("// header\n{text}")).unwrap();
+
+    let mut claude = Mcp::client(&shop.state, "claude-test");
+    let answer = claude.tool(2, "resume", json!({"task": task, "path": root}));
+    assert_eq!(answer["task"]["by"], "codex-test", "{answer}");
+    assert_eq!(
+        answer["pending"],
+        json!(["write the total check"]),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["questions"],
+        json!(["round before or after tax?"]),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["decisions"],
+        json!([{"text": "the total is computed on the server", "by": "codex-test"}]),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["done"],
+        json!([{"text": "read the order flow", "by": "codex-test"}]),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["changed"],
+        json!([{"path": "orders/submitOrder.ts", "change": "edited"}]),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["evidence"][0]["at"], "orders/submitOrder.ts:5-7",
+        "{answer}"
+    );
+    assert_eq!(answer["evidence"][0]["changed"], true, "{answer}");
+    let opened = answer["evidence"][0]["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(answer["evidence"][1].get("changed").is_none(), "{answer}");
+    assert!(answer["evidence"][1].get("handle").is_some(), "{answer}");
+
+    let source = claude.tool(3, "expand", json!({"handle": opened}));
+    assert!(source["source"]
+        .as_str()
+        .unwrap()
+        .contains("client.submit(order)"));
+
+    // The other way: claude saves, codex resumes and sees the decisions of both saves.
+    claude.tool(
+        4,
+        "save",
+        json!({"path": root, "task": task, "decisions": ["keep the old endpoint for now"]}),
+    );
+    let both = codex.tool(5, "resume", json!({"task": task, "path": root}));
+    assert_eq!(both["task"]["by"], "claude-test", "{both}");
+    assert_eq!(
+        both["decisions"],
+        json!([
+            {"text": "keep the old endpoint for now", "by": "claude-test"},
+            {"text": "the total is computed on the server", "by": "codex-test"}
+        ]),
+        "{both}"
+    );
+}
+
+#[test]
+fn http_the_cli_and_mcp_return_the_same_resume_body() {
+    let shop = setup("bodies");
+    let root = shop.root.to_str().unwrap().to_string();
+    let found = ok_json(
+        &shop.service,
+        "/api/find",
+        &[("q", "submitOrder"), ("path", &root)],
+    );
+    let handle = first_handle(&found, "ts:orders/submitOrder#submitOrder");
+    let task = task_of(&save(
+        &shop.service,
+        json!({"path": root, "title": "Same body", "pending": ["one"], "done": ["two"],
+               "evidence": [handle, "orders/index.ts:1-1"]}),
+    ));
+
+    // The latest save carries the pending work and the evidence; the first save's done items stay.
+    let saved = cli_ok(
+        &shop.state,
+        &[
+            "save",
+            "--task",
+            &task,
+            "--done",
+            "three",
+            "--pending",
+            "one",
+            "--evidence",
+            "orders/index.ts:1-1",
+            "--path",
+            &root,
+        ],
+    );
+    assert_eq!(
+        saved.trim(),
+        format!("saved {task}, resume with: synapse resume {task}")
+    );
+
+    for budget in [None, Some("400")] {
+        let mut params = vec![("task", task.as_str()), ("path", root.as_str())];
+        let mut args = vec!["resume", task.as_str(), "--path", root.as_str(), "--json"];
+        let mut arguments = json!({"task": task, "path": root});
+        if let Some(budget) = budget {
+            params.push(("budget", budget));
+            args.extend(["--budget", budget]);
+            arguments["budget"] = json!(400);
+        }
+        let http = resume(&shop.service, &params);
+        assert_eq!(http.status, 200, "{}", http.body);
+        assert_eq!(cli_ok(&shop.state, &args).trim_end(), http.body, "CLI");
+        let mut mcp = Mcp::client(&shop.state, "codex-test");
+        let text = mcp.tool_text(1, "resume", arguments);
+        assert_eq!(text, http.body, "MCP");
+    }
+
+    let text = cli_ok(&shop.state, &["resume", &task, "--path", &root]);
+    assert!(text.starts_with("Same body ("), "{text}");
+    assert!(text.contains("\npending:\n  one\n"), "{text}");
+    assert!(
+        text.contains("done:\n  three (cli)\n  two (unknown)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("evidence:\n  orders/index.ts:1-1  handle "),
+        "{text}"
+    );
+}
+
+#[test]
+fn personal_notes_reach_a_task_only_when_it_shares_them() {
+    let shop = setup("personal");
+    let root = shop.root.to_str().unwrap().to_string();
+    let task = task_of(&save(
+        &shop.service,
+        json!({"path": root, "title": "Private", "done": ["checked"]}),
+    ));
+
+    let id = cli_ok(&shop.state, &["personal", "add", "my own remark"]);
+    let id = id.trim();
+    let hidden = body_of(&resume(&shop.service, &[("task", &task), ("path", &root)]));
+    assert!(hidden.get("personal").is_none(), "{hidden}");
+
+    cli_ok(&shop.state, &["personal", "share", &task]);
+    let shared = body_of(&resume(&shop.service, &[("task", &task), ("path", &root)]));
+    assert_eq!(shared["personal"], json!(["my own remark"]), "{shared}");
+
+    cli_ok(&shop.state, &["personal", "unshare", &task]);
+    let unshared = body_of(&resume(&shop.service, &[("task", &task), ("path", &root)]));
+    assert!(unshared.get("personal").is_none(), "{unshared}");
+
+    let listed = cli_ok(&shop.state, &["personal", "list"]);
+    assert_eq!(listed.trim(), format!("{id}\tmy own remark"));
+    cli_ok(&shop.state, &["personal", "forget", id]);
+    assert_eq!(cli_ok(&shop.state, &["personal", "list"]), "");
+
+    let mut mcp = Mcp::client(&shop.state, "codex-test");
+    let tools = mcp.request(1, "tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["find", "explore", "impact", "context", "expand", "save", "resume"]
+    );
+}
+
+#[test]
+fn an_unknown_task_is_an_error_for_the_direct_commands() {
+    let shop = setup("unknown");
+    for args in [
+        vec!["forget", "0123abcd"],
+        vec!["personal", "share", "0123abcd"],
+        vec!["personal", "unshare", "0123abcd"],
+    ] {
+        let output = cli(&shop.state, &args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("no such task"));
+    }
+}
+
+#[test]
+fn a_rebuild_keeps_tasks_and_forget_removes_every_row() {
+    let shop = setup("forget");
+    let root = shop.root.to_str().unwrap().to_string();
+    let found = ok_json(
+        &shop.service,
+        "/api/find",
+        &[("q", "submitOrder"), ("path", &root)],
+    );
+    let handle = first_handle(&found, "ts:orders/submitOrder#submitOrder");
+    let task = task_of(&save(
+        &shop.service,
+        json!({"path": root, "title": "Rebuild me", "pending": ["p"], "questions": ["q"],
+               "decisions": ["d"], "done": ["x"], "evidence": [handle, "orders/index.ts:1-1"]}),
+    ));
+    let other = task_of(&save(
+        &shop.service,
+        json!({"path": root, "title": "Keep me", "done": ["kept"]}),
+    ));
+
+    cli_ok(&shop.state, &["rebuild", &root]);
+    let after = body_of(&resume(&shop.service, &[("task", &task), ("path", &root)]));
+    assert!(after.get("changed").is_none(), "{after}");
+    assert_eq!(after["task"]["title"], "Rebuild me");
+
+    let listed = cli_ok(&shop.state, &["tasks"]);
+    assert!(
+        listed.contains(&format!("{task}\topen\t1\tRebuild me\t")),
+        "{listed}"
+    );
+
+    cli_ok(
+        &shop.state,
+        &["save", "--task", &task, "--close", "--path", &root],
+    );
+    let closed = cli_ok(&shop.state, &["resume", &task, "--path", &root]);
+    assert!(closed.starts_with("Rebuild me ("), "{closed}");
+    assert!(closed.contains(", closed, 2 saves,"), "{closed}");
+
+    cli_ok(&shop.state, &["forget", &task]);
+    let gone = resume(&shop.service, &[("task", &task), ("path", &root)]);
+    assert_eq!(gone.status, 404, "{}", gone.body);
+    assert_eq!(cli_ok(&shop.state, &["tasks"]).matches(&other).count(), 1);
+
+    let db = Connection::open(shop.state.join("synapse.db")).unwrap();
+    for (sql, what) in [
+        ("SELECT COUNT(*) FROM task WHERE id = ?1", "task"),
+        (
+            "SELECT COUNT(*) FROM handover WHERE task_id = ?1",
+            "handover",
+        ),
+        (
+            "SELECT COUNT(*) FROM task_file WHERE task_id = ?1",
+            "task_file",
+        ),
+    ] {
+        let count: i64 = db.query_row(sql, [&task], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0, "{what} rows of the forgotten task");
+    }
+    let orphans: i64 = db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM handover_item WHERE handover_id NOT IN (SELECT id FROM handover)) \
+             + (SELECT COUNT(*) FROM handover_evidence WHERE handover_id NOT IN (SELECT id FROM handover))",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(orphans, 0);
 }
