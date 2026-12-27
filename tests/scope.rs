@@ -25,3 +25,21 @@ fn isolates_worktrees() {
     assert_eq!(locate(&scope(), None, "submit", &rows), Ok(vec![&rows[1]]));
     assert_eq!(locate(&scope(), None, "unknown", &rows), Ok(vec![]));
 }
+
+#[test]
+fn rejects_stale_request_even_without_matches() {
+    assert_eq!(
+        locate(&scope(), Some("old"), "unknown", &[]),
+        Err(synapse::LookupError::StaleSnapshot)
+    );
+}
+
+#[test]
+fn hides_old_locations_even_without_a_revision_hint() {
+    let mut old = evidence("shop-main", "removed.ts", 12);
+    old.snapshot = "old".into();
+    let rows = [old, evidence("shop-main", "current.ts", 8)];
+    for hint in [None, Some("s1")] {
+        assert_eq!(locate(&scope(), hint, "submit", &rows), Ok(vec![&rows[1]]));
+    }
+}

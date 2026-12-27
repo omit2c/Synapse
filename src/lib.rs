@@ -20,11 +20,16 @@ pub enum LookupError {
 
 pub fn locate<'a>(
     scope: &Scope,
-    _expected: Option<&str>,
+    expected: Option<&str>,
     symbol: &str,
     rows: &'a [Evidence],
 ) -> Result<Vec<&'a Evidence>, LookupError> {
+    if matches!(expected, Some(id) if id != scope.current) {
+        return Err(LookupError::StaleSnapshot);
+    }
     Ok(rows.iter().filter(|row| {
-        row.checkout == scope.checkout && row.symbol == symbol
+        row.checkout == scope.checkout
+            && row.snapshot == scope.current
+            && row.symbol == symbol
     }).collect())
 }
