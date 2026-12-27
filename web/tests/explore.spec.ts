@@ -77,7 +77,8 @@ test("starts clean, asks for a folder, and makes no outside requests", async ({ 
   page.on("request", (request) => origins.add(new URL(request.url()).origin));
   page.on("console", (message) => {
     // React Three Fiber creates a THREE.Clock on start; three r188 warns about it. Not ours to change.
-    const known = message.text().startsWith("THREE.Clock: This module has been deprecated");
+    // Without a graphics card, Chrome's own renderer reports how fast it is.
+    const known = /^THREE\.Clock: This module has been deprecated|GL Driver Message \(OpenGL, Performance,/.test(message.text());
     if ((message.type() === "error" || message.type() === "warning") && !known) problems.push(message.text());
   });
   page.on("pageerror", (error) => problems.push(error.message));
