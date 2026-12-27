@@ -459,9 +459,9 @@ fn impact_lists_every_file_that_uses_a_fact_and_where_only_its_name_stands() {
     assert_eq!(small["omitted"]["files"], 4 - shown);
     assert_eq!(small["items"].as_array().unwrap().len(), 1);
 
-    // Deeper questions are about the chain and list no files.
+    // A deeper question gets the same list first.
     let deep = ok(&fixture, &handles, "impact", &[asked[0], ("depth", "2")]);
-    assert!(deep.get("files").is_none());
+    assert_eq!(places(&deep, "files"), files);
 }
 
 #[test]

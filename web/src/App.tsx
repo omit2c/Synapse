@@ -299,7 +299,8 @@ export function App() {
     const args = { path: root, workspace, q: view.trace, budget: 6000, depth: 8 };
     Promise.all([
       get<Answer>("explore", args, controller.signal),
-      get<Answer>("impact", args, controller.signal),
+      // Its list of files comes first and is not shown here, so it gets room of its own.
+      get<Answer>("impact", { ...args, budget: 12000 }, controller.signal),
     ])
       .then(([explore, impact]) => {
         if (controller.signal.aborted) return;

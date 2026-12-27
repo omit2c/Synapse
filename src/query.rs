@@ -537,8 +537,7 @@ fn gather(
                     } else {
                         Vec::new()
                     };
-                    let direct = dir == Dir::Backward && search.depth == 1;
-                    if direct {
+                    if dir == Dir::Backward {
                         let places = uses::direct(&tx, &checkout.id, &subjects[0], &members)
                             .map_err(internal)?;
                         let search = uses::search(&tx, &checkout.id, &subjects[0], &places)
@@ -548,15 +547,17 @@ fn gather(
                     let (nodes, limited, deeper) =
                         walk(&tx, &checkout.id, subjects, members, dir, search.depth)
                             .map_err(internal)?;
-                    if direct {
+                    // One edge back is the direct users, so what lies behind them is not cut off.
+                    let whole = dir == Dir::Backward && search.depth == 1;
+                    if dir == Dir::Backward {
                         let mut text = hint.take().map_or(String::new(), |hint| hint + " ");
                         text += "`files` is every direct use the index found, apart from any counted in `omitted`.";
-                        if deeper {
+                        if whole && deeper {
                             text += " For indirect uses set depth to 2 or more.";
                         }
                         hint = Some(text);
                     }
-                    (nodes, limited || (deeper && !direct))
+                    (nodes, limited || (deeper && !whole))
                 }
                 _ => (
                     subjects
