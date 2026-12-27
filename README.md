@@ -13,21 +13,28 @@ Synapse is a local-first code navigation project for developers and coding agent
 
 ## What works today
 
+The local service registers source directories and worktrees, finds the checkout that contains a path, and answers authenticated requests on `127.0.0.1`. See [running the local service](docs/local.md).
+
+```sh
+cargo run -- init path/to/project
+cargo run -- serve
+```
+
 The [Rust library](src/lib.rs) looks up an exact symbol in a set of source locations supplied by the caller. It isolates working trees, rejects stale snapshot requests and returns unique locations ordered by path and line. The caller is responsible for authorization.
 
-This is an early development snapshot. Automatic indexing, the CLI, MCP integration and the web interface are on the [roadmap](docs/roadmap.md).
+This is an early development snapshot. Automatic indexing, code queries, MCP integration and the web interface are on the [roadmap](docs/roadmap.md).
 
 ## Try the lookup
 
-With Rust and Cargo installed, run the integration tests offline.
+With Rust and Cargo installed, run the lookup tests. Cargo downloads the locked dependencies on the first run.
 
 ```sh
 git clone https://github.com/omit2c/Synapse.git
 cd Synapse
-cargo test --locked --offline --test scope
+cargo test --locked --test scope
 ```
 
-The [four tests](tests/scope.rs) cover two worktrees containing the same symbol, stale requests, obsolete rows and duplicate locations. To inspect just the worktree case, run `cargo test --locked --offline isolates_worktrees`.
+The [four tests](tests/scope.rs) cover two worktrees containing the same symbol, stale requests, obsolete rows and duplicate locations. To inspect just the worktree case, run `cargo test --locked isolates_worktrees`.
 
 ## Where this is going
 
