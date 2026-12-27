@@ -245,7 +245,7 @@ fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
     }
 }
 
-/// The index is ready once a find names the fixture's functions.
+/// An answer carries `state` until the first pass is over.
 fn ready(service: &Service, root: &Path) {
     let root = root.to_str().unwrap().to_string();
     wait_until("the index", || {
@@ -253,7 +253,7 @@ fn ready(service: &Service, root: &Path) {
             &target("/api/find", &[("q", "submitOrder"), ("path", &root)]),
             &[("Authorization", &service.bearer())],
         );
-        reply.status == 200 && reply.body.contains("ts:orders/submitOrder#submitOrder")
+        reply.status == 200 && !reply.body.contains(r#""state":"#)
     });
 }
 

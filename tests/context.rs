@@ -833,7 +833,8 @@ fn a_handle_expands_its_range_and_pages_with_next() {
         }
     }
     assert!(pages >= 2, "a small budget splits the range");
-    assert_eq!(lines.join("\n"), expected.trim_end_matches('\n'));
+    // A checkout on Windows has CRLF line ends, which an answer does not repeat.
+    assert_eq!(lines, expected.lines().collect::<Vec<_>>());
 }
 
 #[test]
