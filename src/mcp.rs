@@ -9,8 +9,11 @@ use serde_json::{json, Value};
 
 use crate::cli;
 
-const SUPPORTED: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+// 2025-03-26 is left out because it requires batches.
+const SUPPORTED: [&str; 3] = ["2024-11-05", "2025-06-18", "2025-11-25"];
 const NEWEST: &str = "2025-11-25";
+
+const SEARCH: [&str; 6] = ["q", "path", "workspace", "budget", "snapshot", "depth"];
 
 /// A route and its query parameters.
 type Request = (&'static str, Vec<(&'static str, String)>);
@@ -39,9 +42,9 @@ pub fn handle(state_dir: &Path, line: &str) -> Option<Value> {
         return Some(error(Value::Null, -32700, "parse error"));
     };
     let Some(method) = message.get("method").and_then(Value::as_str) else {
-        return message
-            .get("id")
-            .map(|id| error(id.clone(), -32600, "invalid request"));
+        // Batches are answered here too: the newest protocol has none.
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        return Some(error(id, -32600, "invalid request"));
     };
     // Notifications carry no id and get no reply.
     let id = message.get("id")?.clone();
@@ -124,56 +127,32 @@ fn call(state_dir: &Path, params: &Value) -> Value {
     }
 }
 
-/// The route and query parameters for a tool call.
+/// The route and query parameters for a tool call. The service checks the values.
 fn request(name: &str, arguments: &Value) -> Result<Request, String> {
-    let text = |field: &str| -> Result<String, String> {
-        arguments
-            .get(field)
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| format!("{field} must be a string"))
-    };
-    let optional = |field: &str| {
-        arguments
-            .get(field)
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
-    let mut query = Vec::new();
-    let route = match name {
-        "expand" => {
-            query.push(("handle", text("handle")?));
-            if let Some(budget) = arguments.get("budget").and_then(Value::as_u64) {
-                query.push(("budget", budget.to_string()));
-            }
-            return Ok(("/api/expand", query));
-        }
-        "find" => "/api/find",
-        "explore" => "/api/explore",
-        "impact" => "/api/impact",
-        "context" => "/api/context",
+    let (route, fields): (_, &[&'static str]) = match name {
+        "expand" => ("/api/expand", &["handle", "budget"]),
+        "find" => ("/api/find", &SEARCH),
+        "explore" => ("/api/explore", &SEARCH),
+        "impact" => ("/api/impact", &SEARCH),
+        "context" => ("/api/context", &SEARCH),
         other => return Err(format!("unknown tool {other}")),
     };
-    query.push(("q", text("q")?));
-    let path = match optional("path") {
-        Some(path) => path,
-        None => std::env::current_dir()
-            .map_err(|error| error.to_string())?
-            .to_string_lossy()
-            .into_owned(),
-    };
-    query.push(("path", path));
-    if let Some(workspace) = optional("workspace") {
-        query.push(("workspace", workspace));
+    let given = arguments.as_object().ok_or("arguments must be an object")?;
+    if let Some(unknown) = given.keys().find(|key| !fields.contains(&key.as_str())) {
+        return Err(format!("unknown argument {unknown}"));
     }
-    if let Some(snapshot) = optional("snapshot") {
-        query.push(("snapshot", snapshot));
-    }
-    if let Some(budget) = arguments.get("budget").and_then(Value::as_u64) {
-        query.push(("budget", budget.to_string()));
-    }
-    if let Some(depth) = arguments.get("depth").and_then(Value::as_u64) {
-        query.push(("depth", depth.to_string()));
+    let mut query = Vec::new();
+    for &field in fields {
+        match given.get(field) {
+            None | Some(Value::Null) if field == "path" => {
+                let here = std::env::current_dir().map_err(|error| error.to_string())?;
+                query.push((field, here.to_string_lossy().into_owned()));
+            }
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) => query.push((field, text.clone())),
+            Some(Value::Number(number)) => query.push((field, number.to_string())),
+            Some(_) => return Err(format!("{field} must be a string or a number")),
+        }
     }
     Ok((route, query))
 }

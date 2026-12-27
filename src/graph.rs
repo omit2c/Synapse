@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -95,6 +96,8 @@ pub enum LocateError {
     Db(rusqlite::Error),
 }
 
+// A lookup by key or name sorts by `+f.path`: without the plus, SQLite picks the index that is
+// already in path order and reads every fact of the checkout.
 pub(crate) const LOCATIONS: &str =
     "SELECT f.path, f.name, f.kind, f.key, f.start_line, f.end_line, \
     fl.facts_digest IS NOT fl.digest \
@@ -180,7 +183,7 @@ impl Registry {
         }
         let sql = format!(
             "{LOCATIONS} WHERE f.checkout_id = ?1 AND f.name = ?2 \
-             ORDER BY f.path, f.start_line, f.key"
+             ORDER BY +f.path, f.start_line, f.key"
         );
         let mut stmt = tx.prepare(&sql)?;
         let rows = stmt
@@ -410,10 +413,16 @@ pub(crate) fn links(
     column: &str,
     key: &str,
 ) -> rusqlite::Result<Vec<Link>> {
-    // `column` is one of two constants chosen by the callers above.
+    // `column` is one of two constants chosen by the callers. The index is named because SQLite
+    // otherwise prefers the primary key, which reads every edge of the checkout.
+    let index = if column == "source_key" {
+        "edge_from"
+    } else {
+        "edge_to"
+    };
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT path, source_key, kind, target_key, start_line, end_line FROM edge \
-         WHERE checkout_id = ?1 AND {column} = ?2 ORDER BY path, start_line, kind, target_key"
+         INDEXED BY {index} WHERE checkout_id = ?1 AND {column} = ?2 ORDER BY path, start_line, kind, target_key"
     ))?;
     let edges = stmt
         .query_map([checkout, key], |row| {
@@ -429,16 +438,25 @@ pub(crate) fn links(
             ))
         })?
         .collect::<rusqlite::Result<Vec<(String, Edge)>>>()?;
-    edges
-        .into_iter()
-        .map(|(path, edge)| {
-            Ok(Link {
-                path,
-                targets: resolve(conn, checkout, &edge.target_key)?,
-                edge,
-            })
-        })
-        .collect()
+    // Links into a fact share their target, and following forwards is the slow part.
+    let mut resolved: HashMap<String, Vec<String>> = HashMap::new();
+    let mut links = Vec::new();
+    for (path, edge) in edges {
+        let targets = match resolved.get(&edge.target_key) {
+            Some(targets) => targets.clone(),
+            None => {
+                let targets = resolve(conn, checkout, &edge.target_key)?;
+                resolved.insert(edge.target_key.clone(), targets.clone());
+                targets
+            }
+        };
+        links.push(Link {
+            path,
+            targets,
+            edge,
+        });
+    }
+    Ok(links)
 }
 
 // ponytail: chains of forwarding modules are followed this many modules wide. Raise it if a real project needs more.
@@ -463,7 +481,7 @@ fn resolve(conn: &Connection, checkout: &str, key: &str) -> rusqlite::Result<Vec
         return Ok(Vec::new());
     };
     let mut forwards = conn.prepare_cached(
-        "SELECT target_key FROM edge WHERE checkout_id = ?1 AND source_key = ?2 \
+        "SELECT target_key FROM edge INDEXED BY edge_from WHERE checkout_id = ?1 AND source_key = ?2 \
          AND kind = 'forwards' ORDER BY target_key",
     )?;
     let mut modules = vec![module.to_string()];
@@ -502,7 +520,7 @@ pub(crate) fn aliases(
         return Ok(keys);
     };
     let mut forwarders = conn.prepare_cached(
-        "SELECT source_key FROM edge WHERE checkout_id = ?1 AND target_key = ?2 \
+        "SELECT source_key FROM edge INDEXED BY edge_to WHERE checkout_id = ?1 AND target_key = ?2 \
          AND kind = 'forwards' ORDER BY source_key",
     )?;
     let mut next = 0;

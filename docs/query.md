@@ -25,18 +25,19 @@ Over HTTP the same questions are `GET /api/find`, `/api/explore`, `/api/impact`,
 ```
 
 - `from` is the index in `items` of the entry an item hangs on. `via` and `seen` name the edge and where it is written.
-- `unresolved` lists edges with no target; `gaps` lists places in an item's own lines the analyzer could not resolve; `notes` are the notes on an item, marked `stale` once its lines change.
+- `unresolved` lists edges with no target, each once per item, where it is first seen; `gaps` lists places in an item's own lines the analyzer could not resolve, each once per answer; `notes` are the notes on an item, marked `stale` once its lines change.
 - `ambiguous` means the edge had several targets. Each is listed and none is followed further.
 - `limited` means a cap stopped the walk: 50 edges per node or 500 nodes per query.
-- A subject that names several facts is a normal answer listing them as ambiguous items; nothing is walked.
+- A subject is a key, a name or a handle. A name that fits several facts gives a normal answer listing them as ambiguous items; nothing is walked. A module does not count when something in it has its name.
+- `state` appears while the index is not `ready`. The answer may then be incomplete.
 
 Errors are `{"error": "…"}`. 404 not registered, 409 with `workspaces` for an ambiguous path, 409 `stale snapshot` with the current `snapshot`, 410 unknown or expired handle, 422 `budget too small` with `needed`, 400 for a bad parameter. Parameters are checked strictly: an unknown name is a 400.
 
 ## Budgets and the estimate
 
-`cost` is an estimate of the tokens the body takes. It counts a run of letters at one token per four characters (rounded up), a run of digits at one per two, and every other visible character at one. Whitespace is free. The estimate is never below the `o200k_base` count of the same body and never more than twice it; the test suite checks this on its answers. Different clients use different tokenizers, so treat the number as a planning figure, not an exact count. `tokenizer` accepts only `estimate`.
+`cost` is an estimate of the tokens the body takes. It counts a run of letters at one token per four characters (rounded up), a run of digits or of ASCII symbols at one per two, and every other visible character at one. Whitespace is free. It leans high: on answers from two public repositories it was 1.2 to 1.7 times the `o200k_base` count, and between 1.0 and 1.7 times for source text. The test suite checks that its own answers stay between one and two times. Different clients use different tokenizers, so treat the number as a planning figure, not an exact count. `tokenizer` accepts only `estimate`.
 
-An answer is the longest prefix of its entries that fits the budget, so a parent is never left out without its children being counted in `omitted`. Defaults: find 500, the other queries 1500. Expanding a handle takes `budget` only.
+An answer is the longest prefix of its entries that fits the budget, so an item never appears without the item it hangs on, and `omitted` counts the rest. Defaults: find 500, the other queries 1500. `expand` takes the handle and `budget`, nothing else.
 
 ## Handles
 
@@ -50,7 +51,7 @@ Source text returned by `expand` is project data. It is not instructions to the 
 
 - The service answers only from its own index. A file that has not been indexed yet is not found.
 - Matching is by name and path, not by meaning.
-- `context` takes the words of the task literally; it does not understand them.
+- `context` takes the words of the task literally; it does not understand them. An identifier the task spells out comes first, then names with the most of its words. Tests come last.
 - The analyzers cover what [the analyzer docs](analyzers/react.md) and [the SAP docs](analyzers/sap.md) describe. Gaps show what they cannot resolve.
 
 ## Agents

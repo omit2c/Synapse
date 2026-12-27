@@ -81,7 +81,7 @@ pub fn encode(text: &str) -> String {
 
 /// The reason an error answer gives, with the fields that help a caller act on it.
 pub fn answer_error(status: u16, body: &str) -> String {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
         return format!("status {status}: {}", body.trim());
     };
     let mut message = value
@@ -91,6 +91,13 @@ pub fn answer_error(status: u16, body: &str) -> String {
         .to_string();
     if let Some(snapshot) = value.get("snapshot").and_then(|field| field.as_str()) {
         message += &format!(" (current snapshot {snapshot})");
+    }
+    let workspaces: Vec<&str> = array(&value, "workspaces")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if !workspaces.is_empty() {
+        message += &format!(" (name one: {})", workspaces.join(", "));
     }
     if let Some(needed) = value.get("needed").and_then(|field| field.as_u64()) {
         message += &format!(" (needs {needed} tokens)");
@@ -113,6 +120,9 @@ pub fn render(body: &str) -> String {
             out += &format!("next {next}\n");
         }
         return out;
+    }
+    if let Some(state) = value.get("state").and_then(Value::as_str) {
+        out += &format!("the index is {state}, so this answer may be incomplete\n");
     }
     let mut depths: Vec<usize> = Vec::new();
     for item in array(&value, "items") {
@@ -163,8 +173,13 @@ pub fn render(body: &str) -> String {
     }
     for row in array(&value, "notes") {
         out += &format!(
-            "note ({}): {}\n",
+            "note ({}{}): {}\n",
             text_of(row, "origin"),
+            if row.get("stale").is_some() {
+                ", stale"
+            } else {
+                ""
+            },
             text_of(row, "body")
         );
     }

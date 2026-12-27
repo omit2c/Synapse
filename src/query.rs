@@ -67,12 +67,14 @@ struct Held {
     expires: Instant,
 }
 
-/// What a handle names: the file range, the snapshot and the checkout it was issued for.
+/// What a handle names: a fact and its file range, in the snapshot and checkout it was issued for.
+/// The rest of a range that `expand` cut has no key, so it opens but is no subject.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     principal: String,
     checkout: String,
     snapshot: String,
+    key: String,
     path: String,
     start: u32,
     end: u32,
@@ -99,6 +101,7 @@ impl Handles {
             &record.principal,
             &record.checkout,
             &record.snapshot,
+            &record.key,
             &record.path,
         ] {
             hasher.update((field.len() as u64).to_be_bytes());
@@ -239,7 +242,7 @@ impl Request {
             }
         }
         let text = params.q.ok_or_else(|| reason(400, "q is required"))?;
-        if text.is_empty() || text.chars().count() > QUERY_MAX {
+        if text.is_empty() || text.chars().count() > QUERY_MAX || text.contains('\0') {
             return Err(reason(400, "q must be 1 to 256 characters"));
         }
         let path = params
@@ -278,7 +281,6 @@ impl Request {
     }
 }
 
-/// Answers the request in `uri` for `principal`. `uri` is the path and query of `/api/...`.
 /// The paths that `answer` serves.
 pub fn is_route(path: &str) -> bool {
     matches!(
@@ -287,6 +289,7 @@ pub fn is_route(path: &str) -> bool {
     )
 }
 
+/// Answers the request in `uri` for `principal`. `uri` is the path and query of `/api/...`.
 pub fn answer(registry: &Registry, handles: &Mutex<Handles>, principal: &str, uri: &Uri) -> Reply {
     let params = match Query::<Params>::try_from_uri(uri) {
         Ok(Query(params)) => params,
@@ -432,7 +435,7 @@ fn gather(
                 Dir::Backward
             };
             let subjects = match &subject_handle {
-                Some(record) => facts_by_range(&tx, &checkout.id, record).map_err(internal)?,
+                Some(record) => fact_of_handle(&tx, &checkout.id, record).map_err(internal)?,
                 None => subject(&tx, &checkout.id, &search.text).map_err(internal)?,
             };
             match subjects.len() {
@@ -461,12 +464,15 @@ fn gather(
     };
 
     let mut entries = Vec::new();
+    // A module, its class and a method can all contain one gap. The first to list it reports it.
+    let mut reported = HashSet::new();
     let handles_guard = lock(handles);
     for (index, node) in nodes.iter().enumerate() {
         let record = Record {
             principal: principal.to_string(),
             checkout: checkout.id.clone(),
             snapshot: snapshot.clone(),
+            key: node.loc.key.clone(),
             path: node.loc.path.clone(),
             start: node.loc.start_line,
             end: node.loc.end_line,
@@ -477,7 +483,9 @@ fn gather(
             entries.push(Entry::unresolved(index, unresolved));
         }
         for (start, end, reason) in gaps_in(&tx, &checkout.id, &node.loc).map_err(internal)? {
-            entries.push(Entry::gap(index, &node.loc.path, start, end, &reason));
+            if reported.insert((node.loc.path.clone(), start, end, reason.clone())) {
+                entries.push(Entry::gap(index, &node.loc.path, start, end, &reason));
+            }
         }
         for note in graph::annotations_in(&tx, &checkout.id, &node.loc.key).map_err(internal)? {
             entries.push(Entry::note(index, &note.body, &note.origin, note.stale));
@@ -726,27 +734,32 @@ fn rows(
 fn facts_by_key(conn: &Connection, checkout: &str, key: &str) -> rusqlite::Result<Vec<Location>> {
     rows(
         conn,
-        &format!("{LOCATIONS} WHERE f.checkout_id = ?1 AND f.key = ?2 ORDER BY f.path, f.start_line, f.key"),
+        &format!("{LOCATIONS} WHERE f.checkout_id = ?1 AND f.key = ?2 ORDER BY +f.path, f.start_line, f.key"),
         params![checkout, key],
     )
 }
 
-fn facts_by_range(
+fn fact_of_handle(
     conn: &Connection,
     checkout: &str,
     record: &Record,
 ) -> rusqlite::Result<Vec<Location>> {
     rows(
         conn,
-        &format!("{LOCATIONS} WHERE f.checkout_id = ?1 AND f.path = ?2 AND f.start_line = ?3 AND f.end_line = ?4 ORDER BY f.key"),
-        params![checkout, record.path, record.start, record.end],
+        &format!("{LOCATIONS} WHERE f.checkout_id = ?1 AND f.key = ?2 AND f.path = ?3 AND f.start_line = ?4 AND f.end_line = ?5 LIMIT 1"),
+        params![checkout, record.key, record.path, record.start, record.end],
     )
 }
 
-fn facts_by_name(conn: &Connection, checkout: &str, name: &str) -> rusqlite::Result<Vec<Location>> {
+fn facts_by_name(
+    conn: &Connection,
+    checkout: &str,
+    name: &str,
+    collate: &str,
+) -> rusqlite::Result<Vec<Location>> {
     rows(
         conn,
-        &format!("{LOCATIONS} WHERE f.checkout_id = ?1 AND f.name = ?2 ORDER BY f.path, f.start_line, f.key"),
+        &format!("{LOCATIONS} WHERE f.checkout_id = ?1 AND f.name = ?2 {collate} ORDER BY +f.path, f.start_line, f.key"),
         params![checkout, name],
     )
 }
@@ -786,13 +799,31 @@ fn drop_exports(
     Ok(kept)
 }
 
+/// Drops a module that has the name of something in it, such as `CheckoutForm.tsx` with the
+/// component `CheckoutForm`.
+fn drop_modules(locations: &mut Vec<Location>) {
+    let is_module = |loc: &Location| matches!(loc.kind.as_str(), "module" | "test-module");
+    let inside: HashSet<(String, String)> = locations
+        .iter()
+        .filter(|loc| !is_module(loc))
+        .map(|loc| (loc.path.clone(), loc.name.clone()))
+        .collect();
+    locations
+        .retain(|loc| !is_module(loc) || !inside.contains(&(loc.path.clone(), loc.name.clone())));
+}
+
 /// The subject of explore or impact: a key, else the facts named `text`, after the export rule.
 fn subject(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<Vec<Location>> {
     let by_key = facts_by_key(conn, checkout, text)?;
     if !by_key.is_empty() {
         return Ok(by_key);
     }
-    let named = facts_by_name(conn, checkout, text)?;
+    let mut named = facts_by_name(conn, checkout, text, "")?;
+    if named.is_empty() {
+        // ABAP is written in either case.
+        named = facts_by_name(conn, checkout, text, "COLLATE NOCASE")?;
+    }
+    drop_modules(&mut named);
     let matched: HashSet<String> = named.iter().map(|loc| loc.key.clone()).collect();
     drop_exports(conn, checkout, named, &matched)
 }
@@ -943,8 +974,8 @@ struct Child {
     ambiguous: bool,
 }
 
-/// The facts the edges lead to. An edge with no target becomes unresolved; one with several gives
-/// an ambiguous child for each.
+/// The facts the edges lead to. An edge with no target becomes unresolved, listed where it is
+/// first seen; one with several gives an ambiguous child for each.
 fn children_of(
     conn: &Connection,
     checkout: &str,
@@ -956,11 +987,16 @@ fn children_of(
     for link in links {
         let seen = format!("{}:{}", link.path, link.edge.start_line);
         if link.targets.is_empty() {
-            unresolved.push(Unresolved {
-                via: link.edge.kind.clone(),
-                to: link.edge.target_key.clone(),
-                seen,
-            });
+            let known = unresolved
+                .iter()
+                .any(|known| known.via == link.edge.kind && known.to == link.edge.target_key);
+            if !known {
+                unresolved.push(Unresolved {
+                    via: link.edge.kind.clone(),
+                    to: link.edge.target_key.clone(),
+                    seen,
+                });
+            }
             continue;
         }
         let locations = match dir {
@@ -1072,15 +1108,28 @@ fn walk(
     Ok((nodes, limited))
 }
 
+// ponytail: tests are told by their path, so `latest.ts` counts as one and is only listed later. Upgrade path: a fact property set by the analyzers.
+fn is_test(loc: &Location) -> bool {
+    let path = loc.path.to_ascii_lowercase();
+    loc.kind.contains("test") || path.contains("test") || path.contains(".spec.")
+}
+
 /// Context: the words of the task (three or more characters) score the facts whose names contain
-/// them. The best five non-file facts are the seeds; each gets its direct neighbours in both
-/// directions, tests last.
+/// them. The best five are the seeds: an identifier the task spells out, then the most words, then
+/// the shortest name, and tests only after everything else. Each seed gets its direct neighbours
+/// in both directions, tests last.
 fn context(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<(Vec<Node>, bool)> {
-    let mut words: Vec<String> = text
-        .split(|ch: char| !ch.is_alphanumeric())
-        .filter(|word| word.chars().count() >= 3)
+    let split = || {
+        text.split(|ch: char| !ch.is_alphanumeric())
+            .filter(|word| word.chars().count() >= 3)
+    };
+    // A capital inside a word, as in `submitOrder`, marks an identifier.
+    let spelled: HashSet<String> = split()
+        .filter(|word| word.chars().any(char::is_lowercase))
+        .filter(|word| word.chars().skip(1).any(char::is_uppercase))
         .map(str::to_ascii_lowercase)
         .collect();
+    let mut words: Vec<String> = split().map(str::to_ascii_lowercase).collect();
     words.sort();
     words.dedup();
 
@@ -1097,40 +1146,23 @@ fn context(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<(V
             }
         }
     }
-    let mut scored: Vec<(bool, usize, Location)> = candidates
+    let mut seeds: Vec<Location> = candidates
         .into_values()
-        .map(|loc| {
-            let name = loc.name.to_ascii_lowercase();
-            let exact = words.contains(&name);
-            let count = words
-                .iter()
-                .filter(|word| name.contains(word.as_str()))
-                .count();
-            (exact, count, loc)
-        })
-        .collect();
-    scored.sort_by(|a, b| {
-        (
-            !a.0,
-            std::cmp::Reverse(a.1),
-            &a.2.path,
-            a.2.start_line,
-            &a.2.key,
-        )
-            .cmp(&(
-                !b.0,
-                std::cmp::Reverse(b.1),
-                &b.2.path,
-                b.2.start_line,
-                &b.2.key,
-            ))
-    });
-    let seeds: Vec<Location> = scored
-        .into_iter()
-        .map(|(_, _, loc)| loc)
         .filter(|loc| loc.kind != "file")
-        .take(5)
         .collect();
+    drop_modules(&mut seeds);
+    seeds.sort_by_cached_key(|loc| {
+        let name = loc.name.to_ascii_lowercase();
+        let count = words.iter().filter(|word| name.contains(*word)).count();
+        (
+            !spelled.contains(&name),
+            is_test(loc),
+            std::cmp::Reverse(count),
+            name.len(),
+            ident(loc),
+        )
+    });
+    seeds.truncate(5);
 
     let mut limited = false;
     let mut nodes: Vec<Node> = seeds.iter().cloned().map(Node::root).collect();
@@ -1145,7 +1177,7 @@ fn context(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<(V
         let (tests, others): (Vec<Child>, Vec<Child>) = outgoing
             .into_iter()
             .chain(incoming)
-            .partition(|child| child.loc.kind.contains("test"));
+            .partition(|child| is_test(&child.loc));
         for child in others.into_iter().chain(tests) {
             if visited.contains(&ident(&child.loc)) {
                 continue;
@@ -1229,14 +1261,16 @@ fn expand(
     if start == 0 || start > end {
         return stale(&current);
     }
-    let range = &lines[start - 1..end];
+    let wanted = &lines[start - 1..end];
     let render = |count: usize| {
         let mut body = Map::new();
         body.insert("snapshot".into(), json!(&current[..16]));
-        body.insert("at".into(), json!(range_text(&record)));
-        body.insert("source".into(), json!(range[..count].join("\n")));
-        if count < range.len() {
+        let last = record.start + (count.max(1) - 1) as u32;
+        body.insert("at".into(), json!(range(&record.path, record.start, last)));
+        body.insert("source".into(), json!(wanted[..count].join("\n")));
+        if count < wanted.len() {
             let rest = Record {
+                key: String::new(),
                 start: record.start + count as u32,
                 ..record.clone()
             };
@@ -1247,7 +1281,7 @@ fn expand(
     // The page with one line is priced first: a page with no line would hand back the same handle,
     // so it is refused with the tokens that one line needs.
     let one_line = budget::needed(render(1), budget);
-    let fitted: Fitted = match budget::fit(range.len(), budget, render) {
+    let fitted: Fitted = match budget::fit(wanted.len(), budget, render) {
         Ok(fitted) if fitted.count == 0 => {
             return fail(
                 422,
@@ -1257,8 +1291,9 @@ fn expand(
         Ok(fitted) => fitted,
         Err(needed) => return fail(422, json!({"error": "budget too small", "needed": needed})),
     };
-    if fitted.count < range.len() {
+    if fitted.count < wanted.len() {
         let rest = Record {
+            key: String::new(),
             start: record.start + fitted.count as u32,
             ..record.clone()
         };
@@ -1268,10 +1303,6 @@ fn expand(
         status: 200,
         body: fitted.body,
     }
-}
-
-fn range_text(record: &Record) -> String {
-    range(&record.path, record.start, record.end)
 }
 
 fn indexed_digest(
@@ -1305,8 +1336,13 @@ fn read_indexed_file(root: &Path, relative: &str) -> std::io::Result<Option<Vec<
         }
         path.push(part);
     }
-    if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+    let kind = fs::symlink_metadata(&path)?.file_type();
+    if kind.is_symlink() {
         return Ok(None);
+    }
+    // Opening a pipe would wait for a writer.
+    if !kind.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
     }
     let canonical = fs::canonicalize(&path)?;
     if !canonical.starts_with(root) {
@@ -1333,6 +1369,7 @@ mod tests {
             principal: principal.into(),
             checkout: "checkout".into(),
             snapshot: "a".repeat(64),
+            key: "rs:lib".into(),
             path: "src/lib.rs".into(),
             start,
             end: start + 2,

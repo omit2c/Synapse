@@ -2,31 +2,30 @@
 
 use serde_json::{json, Value};
 
-/// The tokens a client is likely to pay for `text`, without a tokenizer. Letters cost one per four
-/// characters of a run, digits one per two, every other visible character one, and whitespace
-/// nothing. It is an estimate: the tests keep it between `o200k_base` and twice that.
+/// The tokens a client is likely to pay for `text`, without a tokenizer. A run of letters costs one
+/// per four characters, a run of digits or of ASCII symbols one per two, any other visible
+/// character one, and whitespace nothing. It is an estimate that leans high: the tests keep it
+/// between `o200k_base` and twice that.
 pub fn estimate(text: &str) -> u64 {
-    let mut total = 0;
-    let (mut letters, mut digits) = (0u64, 0u64);
-    for ch in text.chars() {
-        if ch.is_ascii_alphabetic() {
-            total += digits.div_ceil(2);
-            digits = 0;
-            letters += 1;
-        } else if ch.is_ascii_digit() {
-            total += letters.div_ceil(4);
-            letters = 0;
-            digits += 1;
-        } else {
-            total += letters.div_ceil(4) + digits.div_ceil(2);
-            letters = 0;
-            digits = 0;
-            if !ch.is_whitespace() {
-                total += 1;
+    // Whitespace, letters, digits, ASCII symbols, everything else.
+    let class_of = |ch: char| match ch {
+        _ if ch.is_whitespace() => 0,
+        _ if ch.is_ascii_alphabetic() => 1,
+        _ if ch.is_ascii_digit() => 2,
+        _ if ch.is_ascii() => 3,
+        _ => 4,
+    };
+    let (mut total, mut class, mut run) = (0, 0, 0u64);
+    for next in text.chars().map(class_of).chain([0]) {
+        if next != class {
+            if class != 0 {
+                total += run.div_ceil([1, 4, 2, 2, 1][class]);
             }
+            (class, run) = (next, 0);
         }
+        run += 1;
     }
-    total + letters.div_ceil(4) + digits.div_ceil(2)
+    total
 }
 
 /// The longest prefix of an answer that fits: `count` entries and the body that carries them.
@@ -101,6 +100,8 @@ mod tests {
         assert_eq!(estimate("12345"), 3);
         assert_eq!(estimate("a{ b"), 3);
         assert_eq!(estimate("ab12"), 2);
+        assert_eq!(estimate("\":\""), 2);
+        assert_eq!(estimate("日本 語"), 3);
     }
 
     #[test]

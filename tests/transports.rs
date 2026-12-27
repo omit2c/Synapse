@@ -125,14 +125,8 @@ impl Service {
     }
 
     fn stop(&mut self) {
-        let _ = Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
-            .status();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while self.child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "service did not stop");
-            sleep(Duration::from_millis(20));
-        }
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
     }
 }
 
@@ -557,6 +551,7 @@ fn a_symlink_swapped_in_for_an_indexed_file_is_refused() {
         &target("/api/expand", &[("handle", &handle)]),
         &[("Authorization", &bearer)],
     );
+    // 409 when the watcher has already dropped the file from the index.
     assert!(
         reply.status == 403 || reply.status == 409,
         "status {}: {}",
@@ -567,6 +562,74 @@ fn a_symlink_swapped_in_for_an_indexed_file_is_refused() {
         !reply.body.contains("outside text"),
         "outside content was read"
     );
+}
+
+#[test]
+fn the_cli_prints_text_and_errors_that_say_what_to_do() {
+    let base = scratch("text");
+    let state = base.join("state");
+    let root = shop(&base);
+    let service = Service::start(&state);
+    index_ready(&state, &root);
+    ready(&service, &root);
+    let root_text = root.to_str().unwrap();
+
+    let text = cli_ok(
+        &state,
+        &["impact", "ts:api/client#client", "--path", root_text],
+    );
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines[0].starts_with("constant ts:api/client#client  api/client.ts:"),
+        "{text}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("  ") && line.contains(" via calls  ")),
+        "{text}"
+    );
+    assert!(lines.last().unwrap().starts_with("omitted: "), "{text}");
+
+    cli_ok(&state, &["init", root_text, "--workspace", "second"]);
+    let asked = ["find", "submitOrder", "--path", root_text];
+    let output = cli(&state, &asked);
+    assert_eq!(output.status.code(), Some(1));
+    let reason = String::from_utf8(output.stderr).unwrap();
+    assert!(reason.contains("(name one: main, second)"), "{reason}");
+    let named = cli_ok(&state, &[&asked[..], &["--workspace", "main"]].concat());
+    assert!(
+        named.contains("ts:orders/submitOrder#submitOrder"),
+        "{named}"
+    );
+
+    // MCP passes the same reasons on, and does not drop an argument it cannot use.
+    let mut mcp = Mcp::start(&state);
+    for (arguments, expected) in [
+        (
+            json!({"q": "x", "path": root_text}),
+            "name one: main, second",
+        ),
+        (
+            json!({"q": "x", "path": root_text, "budget": "lots"}),
+            "budget must be",
+        ),
+        (
+            json!({"q": "x", "path": root_text, "budget": [1]}),
+            "budget must be",
+        ),
+        (
+            json!({"q": "x", "path": root_text, "limit": 3}),
+            "unknown argument limit",
+        ),
+        (json!({"path": root_text}), "q is required"),
+        (json!({"q": "x"}), "not registered"),
+    ] {
+        let reply = mcp.tool(1, "find", arguments);
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -610,6 +673,8 @@ fn mcp_handshake_unknown_method_and_malformed_lines() {
     let malformed = mcp.raw("{not json");
     assert_eq!(malformed["error"]["code"], -32700);
     assert_eq!(malformed["id"], Value::Null);
+    let batch = mcp.raw(r#"[{"jsonrpc":"2.0","id":6,"method":"ping"}]"#);
+    assert_eq!(batch["error"]["code"], -32600);
 }
 
 #[test]

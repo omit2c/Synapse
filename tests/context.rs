@@ -5,6 +5,7 @@
 #[allow(dead_code)]
 mod support;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -101,8 +102,7 @@ fn keys(answer: &Value) -> Vec<String> {
 }
 
 fn o200k(text: &str) -> u64 {
-    tiktoken_rs::o200k_base()
-        .unwrap()
+    tiktoken_rs::o200k_base_singleton()
         .encode_ordinary(text)
         .len() as u64
 }
@@ -518,10 +518,37 @@ fn a_name_that_names_several_facts_walks_nothing() {
     let handles = handles();
     let answer = ok(&fixture, &handles, "explore", &[("q", "submitOrder")]);
     let items = answer["items"].as_array().unwrap();
-    assert_eq!(items.len(), 4);
+    // The modules of the same name are left out: the functions in them are what is meant.
+    assert_eq!(
+        keys(&answer),
+        [
+            "ts:legacy/submitOrder#submitOrder",
+            "ts:orders/submitOrder#submitOrder"
+        ]
+    );
     for item in items {
         assert_eq!(item["ambiguous"], true);
         assert!(item.get("from").is_none());
+    }
+
+    // Each handle names its own fact, also where facts share a range.
+    let found = ok(
+        &fixture,
+        &handles,
+        "find",
+        &[("q", "submitOrder"), ("budget", "4000")],
+    );
+    let found = found["items"].as_array().unwrap();
+    let issued: HashSet<&str> = found
+        .iter()
+        .map(|item| item["handle"].as_str().unwrap())
+        .collect();
+    assert_eq!(issued.len(), found.len());
+    for item in found {
+        let handle = item["handle"].as_str().unwrap();
+        let answer = ok(&fixture, &handles, "impact", &[("q", handle)]);
+        assert_eq!(answer["items"][0]["key"], item["key"]);
+        assert!(answer["items"][0].get("ambiguous").is_none());
     }
 }
 
@@ -681,24 +708,20 @@ fn context_seeds_by_words_and_puts_tests_last() {
         &[("q", "submit order form"), ("budget", "20000")],
     );
     let items = answer["items"].as_array().unwrap();
-    assert_eq!(
-        items[0]["key"], "ts:api/client#Order",
-        "an exact name wins over counts"
-    );
     let seeds: Vec<&str> = items
         .iter()
         .filter(|item| item.get("from").is_none())
         .map(|item| item["key"].as_str().unwrap())
         .collect();
-    // Exact names first (Order, and submit for the word "submit"), then the best counts by path.
+    // Two words before one, then the shorter name. Tests come after everything else.
     assert_eq!(
         seeds,
         [
+            "ts:legacy/submitOrder#submitOrder",
+            "ts:orders/submitOrder#submitOrder",
             "ts:api/client#Order",
             "ts:api/client#client.submit",
-            "ts:legacy/submitOrder",
-            "ts:legacy/submitOrder#submitOrder",
-            "ts:orders/submitOrder",
+            "ts:web/src/checkout/OrderTotal#OrderTotal",
         ]
     );
     for (seed, _) in seeds.iter().enumerate() {
@@ -720,6 +743,51 @@ fn context_seeds_by_words_and_puts_tests_last() {
             );
         }
     }
+}
+
+#[test]
+fn an_identifier_the_task_spells_out_is_the_first_seed() {
+    let fixture = Fixture::open("shop", "context-spelled");
+    let handles = handles();
+    let answer = ok(
+        &fixture,
+        &handles,
+        "context",
+        &[("q", "submit order fails after loadReceipt")],
+    );
+    assert_eq!(
+        answer["items"][0]["key"],
+        "ts:web/src/checkout/Receipt#loadReceipt"
+    );
+}
+
+#[test]
+fn a_gap_and_an_unresolved_link_are_reported_once() {
+    let fixture = Fixture::open("shop", "report-once");
+    write(
+        &fixture.root,
+        "once/twice.ts",
+        "import { gone } from \"./missing\";\nexport function twice(name: string) {\n  gone();\n  gone();\n  return import(name);\n}\n",
+    );
+    fixture.index();
+    let handles = handles();
+    let found = ok(&fixture, &handles, "find", &[("q", "twice")]);
+    assert!(found["items"].as_array().unwrap().len() >= 3);
+    assert_eq!(found["gaps"].as_array().unwrap().len(), 1);
+    let explored = ok(
+        &fixture,
+        &handles,
+        "explore",
+        &[("q", "ts:once/twice#twice")],
+    );
+    let calls: Vec<&Value> = explored["unresolved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["via"] == "calls")
+        .collect();
+    assert_eq!(calls.len(), 1, "{explored}");
+    assert_eq!(calls[0]["seen"], "once/twice.ts:3");
 }
 
 #[test]
@@ -752,9 +820,13 @@ fn a_handle_expands_its_range_and_pages_with_next() {
         pages += 1;
         assert!(pages < 64, "paging does not end");
         let source = page["source"].as_str().unwrap();
-        if !source.is_empty() {
-            lines.extend(source.split('\n').map(str::to_string));
-        }
+        let first = lines.len() + 1;
+        lines.extend(source.split('\n').map(str::to_string));
+        assert_eq!(
+            page["at"],
+            format!("web/src/checkout/Gaps.tsx:{first}-{}", lines.len()),
+            "a page names the lines it shows"
+        );
         match page["next"].as_str() {
             Some(handle) => next = handle.to_string(),
             None => break,
@@ -827,6 +899,7 @@ fn bad_parameters_are_400_and_unknown_checkouts_404() {
         ("find", vec![]),
         ("find", vec![("q", "")]),
         ("find", vec![("q", long.as_str())]),
+        ("find", vec![("q", "submit\0Order")]),
         ("find", vec![("q", "submitOrder"), ("budget", "0")]),
         ("find", vec![("q", "submitOrder"), ("budget", "20001")]),
         ("find", vec![("q", "submitOrder"), ("budget", "lots")]),
