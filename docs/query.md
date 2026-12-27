@@ -13,7 +13,7 @@ synapse expand HANDLE      # the source behind a handle from an earlier answer
 synapse mcp                # the MCP stdio adapter
 ```
 
-Flags: `--path` (absolute path inside the checkout; default the current directory), `--workspace` (when the path is registered in several), `--budget` (1 to 20000), `--snapshot` (the snapshot the answer must come from, at least 16 characters), `--depth` (1 to 12, `explore` and `impact` only), `--json` (print the body as the service sent it). Without `--json` you get one line per item, indented by depth, then unresolved links, gaps, notes and one line for omissions.
+Flags: `--path` (absolute path inside the checkout, also a folder or file in it; default the current directory), `--workspace` (when the path is registered in several), `--budget` (1 to 20000), `--snapshot` (the snapshot the answer must come from, at least 16 characters), `--depth` (1 to 12, `explore` and `impact` only), `--json` (print the body as the service sent it). Without `--json` you get one line per item, indented by depth, then unresolved links, gaps, notes and one line for omissions.
 
 Over HTTP the same questions are `GET /api/find`, `/api/explore`, `/api/impact`, `/api/context` and `/api/expand`, with the same parameters as query strings, authenticated as described in [API access](local.md#api-access).
 
@@ -28,7 +28,9 @@ Over HTTP the same questions are `GET /api/find`, `/api/explore`, `/api/impact`,
 - `unresolved` lists edges with no target, each once per item, where it is first seen; `gaps` lists places in an item's own lines the analyzer could not resolve, each once per answer; `notes` are the notes on an item, marked `stale` once its lines change.
 - `ambiguous` means the edge had several targets. Each is listed and none is followed further.
 - `limited` means a cap stopped the walk: 50 edges per node or 500 nodes per query.
-- A subject is a key, a name or a handle. A name that fits several facts gives a normal answer listing them as ambiguous items; nothing is walked. A module does not count when something in it has its name.
+- A subject is a key, a name or a handle. The end of a key works too, in the way source code writes it: `lib/auth.tsx#useUser`, `CheckoutForm#CheckoutForm`, or `zcl_order=>submit` in ABAP. Case does not count there.
+- When a name fits several facts, `path` chooses: a fact in that folder or file wins over those outside it. If several are left, the answer lists them as ambiguous items and nothing is walked. A module does not count when something in it has its name.
+- `hint` says what to do next when nothing matched, when several facts fit, or when the path chose between facts of one name.
 - `state` appears while the index is not `ready`. The answer may then be incomplete.
 
 Errors are `{"error": "…"}`. 404 not registered, 409 with `workspaces` for an ambiguous path, 409 `stale snapshot` with the current `snapshot`, 410 unknown or expired handle, 422 `budget too small` with `needed`, 400 for a bad parameter. Parameters are checked strictly: an unknown name is a 400.
@@ -73,7 +75,7 @@ Limits: 50 entries per list, 1000 characters per entry and 200 for a title. An e
 
 - The service answers only from its own index. A file that has not been indexed yet is not found.
 - Matching is by name and path, not by meaning.
-- `context` takes the words of the task literally; it does not understand them. An identifier the task spells out comes first, then names with the most of its words. Tests come last.
+- `context` takes the words of the task literally; it does not understand them. An identifier the task spells out comes first, then facts inside `path`, then names with the most of its words. Tests come last.
 - The analyzers cover what [the analyzer docs](analyzers/react.md) and [the SAP docs](analyzers/sap.md) describe. Gaps show what they cannot resolve.
 
 ## Agents

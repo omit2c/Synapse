@@ -479,22 +479,48 @@ fn gather(
         }
     }
     let state = index_state(&tx, &checkout.id).map_err(internal)?;
+    let within = within(&checkout.root, &search.path);
+    let mut hint = None;
 
     let (nodes, limited) = match search.kind {
         Kind::Find => {
-            let (found, limited) = find(&tx, &checkout.id, &search.text).map_err(internal)?;
+            let (found, limited) =
+                find(&tx, &checkout.id, &search.text, &within).map_err(internal)?;
+            if found.is_empty() {
+                hint = Some(FIND_NOTHING.to_string());
+            }
             (plain(found), limited)
         }
-        Kind::Context => context(&tx, &checkout.id, &search.text).map_err(internal)?,
+        Kind::Context => {
+            let (nodes, limited) =
+                context(&tx, &checkout.id, &search.text, &within).map_err(internal)?;
+            if nodes.is_empty() {
+                hint = Some(CONTEXT_NOTHING.to_string());
+            }
+            (nodes, limited)
+        }
         Kind::Explore | Kind::Impact => {
             let dir = if search.kind == Kind::Explore {
                 Dir::Forward
             } else {
                 Dir::Backward
             };
-            let subjects = match &subject_handle {
+            let mut subjects = match &subject_handle {
                 Some(record) => fact_of_handle(&tx, &checkout.id, record).map_err(internal)?,
                 None => subject(&tx, &checkout.id, &search.text).map_err(internal)?,
+            };
+            // The path the caller asked from chooses between facts of one name.
+            let named = subjects.len();
+            if subjects.iter().any(|loc| inside(&loc.path, &within)) {
+                subjects.retain(|loc| inside(&loc.path, &within));
+            }
+            hint = match (subjects.len(), named - subjects.len()) {
+                (0, _) => Some(SUBJECT_NOTHING.to_string()),
+                (1, 0) => None,
+                (1, others) => Some(format!(
+                    "The path chose this fact. Others of this name outside it: {others}."
+                )),
+                _ => Some(SUBJECT_SEVERAL.to_string()),
             };
             match subjects.len() {
                 0 => (Vec::new(), false),
@@ -554,9 +580,38 @@ fn gather(
     Ok(Gathered {
         snapshot,
         state,
+        hint,
         entries,
         limited,
     })
+}
+
+const FIND_NOTHING: &str = "Nothing matches. find takes one name or a part of a path. For a task in words use context. The text may still be in a file, so search the files too.";
+const CONTEXT_NOTHING: &str =
+    "No fact has one of these words in its name. Search the files instead.";
+const SUBJECT_NOTHING: &str = "No fact has this name or key, so this says nothing about its links. Use find with a part of the name to get the key.";
+const SUBJECT_SEVERAL: &str = "Several facts fit and none was followed. Ask again with the key of one of them, or with a path to the folder it is in.";
+
+/// The folder or file asked from, relative to the checkout and with `/`. Empty at its root.
+fn within(root: &Path, path: &Path) -> String {
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let parts: Vec<_> = path
+        .strip_prefix(root)
+        .map(|rest| rest.components().map(|part| part.as_os_str()).collect())
+        .unwrap_or_default();
+    parts
+        .iter()
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Whether the file `path` is `within` or lies in it.
+fn inside(path: &str, within: &str) -> bool {
+    within.is_empty()
+        || path
+            .strip_prefix(within)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 fn stale(current: &str) -> Reply {
@@ -586,6 +641,8 @@ pub(crate) fn index_state(conn: &Connection, checkout: &str) -> rusqlite::Result
 struct Gathered {
     snapshot: String,
     state: Option<String>,
+    /// What to do next, when the answer alone does not say it.
+    hint: Option<String>,
     entries: Vec<Entry>,
     limited: bool,
 }
@@ -702,6 +759,9 @@ fn render(gathered: &Gathered, count: usize) -> Value {
     );
     if let Some(state) = &gathered.state {
         body.insert("state".into(), json!(state));
+    }
+    if let Some(hint) = &gathered.hint {
+        body.insert("hint".into(), json!(hint));
     }
     let shown: [usize; 4] = std::array::from_fn(|slot| lists[slot].len());
     let [items, unresolved, gaps, notes] = lists;
@@ -874,9 +934,15 @@ fn drop_modules(locations: &mut Vec<Location>) {
         .retain(|loc| !is_module(loc) || !inside.contains(&(loc.path.clone(), loc.name.clone())));
 }
 
-/// The subject of explore or impact: a key, else the facts named `text`, after the export rule.
+/// The subject of explore or impact: a key, else the facts named `text`, after the export rule,
+/// else the facts whose key ends in `text`. A file has no links, so what it defines goes first.
 fn subject(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<Vec<Location>> {
     let by_key = facts_by_key(conn, checkout, text)?;
+    if by_key.iter().any(|loc| loc.kind == "file") {
+        let mut ending = facts_by_ending(conn, checkout, text)?;
+        ending.retain(|loc| loc.path == text);
+        return Ok(if ending.is_empty() { by_key } else { ending });
+    }
     if !by_key.is_empty() {
         return Ok(by_key);
     }
@@ -885,9 +951,55 @@ fn subject(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<Ve
         // ABAP is written in either case.
         named = facts_by_name(conn, checkout, text, "COLLATE NOCASE")?;
     }
+    if named.is_empty() {
+        named = facts_by_ending(conn, checkout, text)?;
+    }
     drop_modules(&mut named);
     let matched: HashSet<String> = named.iter().map(|loc| loc.key.clone()).collect();
     drop_exports(conn, checkout, named, &matched)
+}
+
+/// Facts whose key ends in `text`, written the way source code and people write it: `=>`, `->`
+/// and `::` stand for `#`, a TypeScript file may keep its extension, and case does not count. So
+/// `zcl_order=>submit` and `lib/auth.tsx#useUser` name one method and one constant.
+fn facts_by_ending(
+    conn: &Connection,
+    checkout: &str,
+    text: &str,
+) -> rusqlite::Result<Vec<Location>> {
+    let mut wanted = text.to_ascii_lowercase();
+    for sign in ["=>", "->", "::"] {
+        wanted = wanted.replace(sign, "#");
+    }
+    let (file, member) = wanted.split_once('#').unwrap_or((&wanted, ""));
+    let file = [".tsx", ".ts"]
+        .iter()
+        .find_map(|extension| file.strip_suffix(extension))
+        .unwrap_or(file);
+    let wanted = if member.is_empty() {
+        file.to_string()
+    } else {
+        format!("{file}#{member}")
+    };
+    // ponytail: reads every key of the checkout, and only for a text that is no key and no name. Upgrade path: a column with the reversed key and an index on it.
+    let mut found = rows(
+        conn,
+        &format!(
+            "{LOCATIONS} WHERE f.checkout_id = ?1 AND f.kind <> 'file' \
+             AND substr(replace(lower(f.key), '=>', '#'), -length(?2)) = ?2 \
+             ORDER BY +f.path, f.start_line, f.key"
+        ),
+        params![checkout, wanted],
+    )?;
+    // The match has to start where a part of the key starts: `auth#useUser` is not `oauth#useUser`.
+    found.retain(|loc| {
+        let key = loc.key.to_ascii_lowercase().replace("=>", "#");
+        let before = key
+            .strip_suffix(&wanted)
+            .and_then(|rest| rest.chars().last());
+        before.is_none_or(|ch| "/:#~.".contains(ch))
+    });
+    Ok(found)
 }
 
 /// Facts whose key is `key` plus `.`, `#` or `~` and more, sorted by key.
@@ -933,8 +1045,14 @@ fn gaps_in(
 }
 
 /// Find: exact key, exact name, name without case, name prefix, then any other match of name or
-/// path. Within a rank, `file` facts come last, then path, line and key.
-fn find(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<(Vec<Location>, bool)> {
+/// path. Within a rank, what lies `within` the path asked from comes first and `file` facts come
+/// last, then path, line and key.
+fn find(
+    conn: &Connection,
+    checkout: &str,
+    text: &str,
+    within: &str,
+) -> rusqlite::Result<(Vec<Location>, bool)> {
     // ponytail: candidates are ranked in Rust over every match. Upgrade path: rank in SQL with LIMIT.
     let sql = format!(
         "{LOCATIONS} WHERE f.checkout_id = ?1 AND (f.key = ?2 OR lower(f.name) = lower(?2) \
@@ -962,14 +1080,15 @@ fn find(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<(Vec<
             4
         }
     };
-    found.sort_by(|a, b| {
-        (rank(a), a.kind == "file", &a.path, a.start_line, &a.key).cmp(&(
-            rank(b),
-            b.kind == "file",
-            &b.path,
-            b.start_line,
-            &b.key,
-        ))
+    found.sort_by_cached_key(|loc| {
+        (
+            rank(loc),
+            !inside(&loc.path, within),
+            loc.kind == "file",
+            loc.path.clone(),
+            loc.start_line,
+            loc.key.clone(),
+        )
     });
     let matched: HashSet<String> = found.iter().map(|loc| loc.key.clone()).collect();
     let found = drop_exports(conn, checkout, found, &matched)?;
@@ -1177,10 +1296,16 @@ fn is_test(loc: &Location) -> bool {
 }
 
 /// Context: the words of the task (three or more characters) score the facts whose names contain
-/// them. The best five are the seeds: an identifier the task spells out, then the most words, then
-/// the shortest name, and tests only after everything else. Each seed gets its direct neighbours
+/// them. The best five are the seeds: an identifier the task spells out, then what lies `within`
+/// the path asked from, then the most words, then the shortest name, and tests only after
+/// everything else. Each seed gets its direct neighbours
 /// in both directions, tests last.
-fn context(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<(Vec<Node>, bool)> {
+fn context(
+    conn: &Connection,
+    checkout: &str,
+    text: &str,
+    within: &str,
+) -> rusqlite::Result<(Vec<Node>, bool)> {
     let split = || {
         text.split(|ch: char| !ch.is_alphanumeric())
             .filter(|word| word.chars().count() >= 3)
@@ -1219,6 +1344,7 @@ fn context(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<(V
         (
             !spelled.contains(&name),
             is_test(loc),
+            !inside(&loc.path, within),
             std::cmp::Reverse(count),
             name.len(),
             ident(loc),

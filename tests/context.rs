@@ -59,7 +59,7 @@ fn ask_as(
     for (name, value) in params {
         uri += &format!("{name}={}&", enc(value));
     }
-    if route != "expand" {
+    if route != "expand" && params.iter().all(|(name, _)| *name != "path") {
         uri += &format!("path={}", enc(&root));
     }
     let uri = uri.parse().unwrap();
@@ -549,6 +549,93 @@ fn a_name_that_names_several_facts_walks_nothing() {
         let answer = ok(&fixture, &handles, "impact", &[("q", handle)]);
         assert_eq!(answer["items"][0]["key"], item["key"]);
         assert!(answer["items"][0].get("ambiguous").is_none());
+    }
+}
+
+#[test]
+fn the_path_asked_from_chooses_between_facts_of_one_name() {
+    let fixture = Fixture::open("shop", "path-chooses");
+    let handles = handles();
+    let from = |place: &str| fixture.root.join(place).to_str().unwrap().to_string();
+    let hint = |answer: &Value| answer["hint"].as_str().unwrap_or_default().to_string();
+
+    // A folder and a file both choose. The walk still leaves the folder: the callers are in `web`.
+    for place in ["orders", "orders/submitOrder.ts"] {
+        let asked = [("q", "submitOrder"), ("path", &from(place))];
+        let answer = ok(&fixture, &handles, "impact", &asked);
+        assert_eq!(keys(&answer)[0], "ts:orders/submitOrder#submitOrder");
+        assert!(answer["items"][0].get("ambiguous").is_none());
+        assert!(keys(&answer).contains(&"ts:web/src/checkout/CheckoutForm#CheckoutForm".into()));
+        assert!(hint(&answer).contains("outside it: 1"), "{answer}");
+        let found = ok(&fixture, &handles, "find", &asked);
+        assert_eq!(keys(&found)[0], "ts:orders/submitOrder", "{found}");
+    }
+
+    // A path that holds none of them chooses nothing, and the answer says how to go on.
+    let answer = ok(
+        &fixture,
+        &handles,
+        "impact",
+        &[("q", "submitOrder"), ("path", &from("web"))],
+    );
+    assert_eq!(keys(&answer).len(), 2);
+    assert!(hint(&answer).contains("Ask again with the key"), "{answer}");
+
+    // A name found once needs no path and no hint.
+    let answer = ok(
+        &fixture,
+        &handles,
+        "explore",
+        &[("q", "loadReceipt"), ("path", &from("api"))],
+    );
+    assert_eq!(keys(&answer), ["ts:web/src/checkout/Receipt#loadReceipt"]);
+    assert_eq!(hint(&answer), "");
+}
+
+#[test]
+fn a_subject_is_found_the_way_people_write_it() {
+    let shop = Fixture::open("shop", "written-shop");
+    let shipping = Fixture::open("shipping", "written-shipping");
+    let handles = handles();
+    for (fixture, text, key) in [
+        (
+            &shop,
+            "CheckoutForm#CheckoutForm",
+            "ts:web/src/checkout/CheckoutForm#CheckoutForm",
+        ),
+        (
+            &shop,
+            "orders/submitOrder.ts::submitOrder",
+            "ts:orders/submitOrder#submitOrder",
+        ),
+        (&shop, "orders/submitOrder.ts", "ts:orders/submitOrder"),
+        (
+            &shipping,
+            "zcl_shipment_util=>calculate",
+            "sap:ERP/CLAS/ZCL_SHIPMENT_UTIL#CALCULATE",
+        ),
+        (
+            &shipping,
+            "lhc_shipment=>freightof",
+            "sap:ERP/CLAS//ACME/BP_SHIPMENT#LHC_SHIPMENT=>FREIGHTOF",
+        ),
+    ] {
+        let answer = ok(fixture, &handles, "impact", &[("q", text)]);
+        assert_eq!(keys(&answer)[0], key, "{text}");
+        assert!(answer["items"][0].get("ambiguous").is_none(), "{text}");
+    }
+
+    // An end that starts inside a word is no match, and nothing found is said, not implied.
+    for text in ["Order.ts#submitOrder", "nosuchthing"] {
+        for route in ["explore", "impact"] {
+            let answer = ok(&shop, &handles, route, &[("q", text)]);
+            assert!(keys(&answer).is_empty(), "{answer}");
+            assert!(answer["hint"].as_str().unwrap().contains("No fact has"));
+        }
+    }
+    for route in ["find", "context"] {
+        let answer = ok(&shop, &handles, route, &[("q", "nosuchthing")]);
+        assert!(answer["hint"].is_string(), "{answer}");
     }
 }
 
