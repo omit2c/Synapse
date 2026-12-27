@@ -75,11 +75,11 @@ const STEPS = 240;
 const REST = 2.6;
 const SPRING = 0.4;
 const REPEL = 0.7;
-/** Keeps places without links near the rest. */
-const PULL = 0.08;
 
 function relax(ids: string[], sizes: number[], links: Link[]): Vec[] {
   const n = ids.length;
+  // Keeps places without links near the rest. Many places need the room more.
+  const pull = 0.5 / Math.max(n, 6);
   const spread = Math.sqrt(Math.max(n, 1)) * REST;
   const pos: Vec[] = ids.map((id) => {
     const next = random(hash(id));
@@ -87,7 +87,7 @@ function relax(ids: string[], sizes: number[], links: Link[]): Vec[] {
   });
   for (let step = 0; step < STEPS; step++) {
     const heat = 1 - step / STEPS;
-    const force = pos.map(([x, y]) => [-x * PULL, -y * PULL]);
+    const force = pos.map(([x, y]) => [-x * pull, -y * pull]);
     // Moves a and b along the line between them: apart when the strength is positive.
     const act = (a: number, b: number, strength: (distance: number) => number) => {
       const x = pos[a][0] - pos[b][0];

@@ -16,6 +16,13 @@ const GROUND = "#07090a";
 const SOMA = 0.13;
 const GLIDE_MS = 250;
 
+// Class lists that repeat in this file.
+const MAP = "absolute inset-0 bg-[radial-gradient(ellipse_at_46%_44%,#1b262a_0%,var(--color-ground)_62%)]";
+const MAP_NOTE = "absolute top-3 left-4 text-[13px] text-muted";
+const TOOL = "rounded-md border border-rule bg-[rgba(16,19,19,0.88)] px-2.5 py-[5px] text-[13px]";
+const LABEL = "label absolute px-1.5 py-px whitespace-nowrap rounded bg-[rgba(7,9,10,0.74)] font-medium text-[13px]/[18px] text-ink";
+const LABEL_STRONG = "label absolute px-1.5 py-px whitespace-nowrap rounded bg-[rgba(7,9,10,0.74)] font-medium text-[13px]/[18px] text-accent-ink";
+
 export type Api = { zoom(factor: number): void; fit(): void };
 type Frame = { w: number; h: number; points: [number, number, number][] };
 
@@ -122,6 +129,9 @@ function buildScene(model: Model, selected: string | null): Built {
   }
   const alphaOf = (index: number) => (hot.size === 0 || hot.has(index) || near.has(index) ? 1 : 0.38);
 
+  // Light adds up where links cross, so many links are drawn fainter, and once each.
+  const dense = model.edges.length > 80;
+  const faint = Math.min(0.85, 6 / Math.sqrt(model.edges.length)) * (hot.size > 0 ? 0.5 : 1);
   model.edges.forEach((edge) => {
     const a = cells[edge.from];
     const b = cells[edge.to];
@@ -135,7 +145,7 @@ function buildScene(model: Model, selected: string | null): Built {
     const end = to.clone().addScaledVector(unit, -b.radius * 0.4 - 0.1);
     const side = new THREE.Vector3(-unit.y, unit.x, 0);
     // One fibre per doubling of the count, up to six. Dashed when the target is not certain.
-    const count = Math.min(6, 1 + Math.floor(Math.log2(Math.max(1, edge.count))));
+    const count = dense ? 1 : Math.min(6, 1 + Math.floor(Math.log2(Math.max(1, edge.count))));
     const tail = lit ? new THREE.Color("#7a4a2a") : new THREE.Color("#2f6172");
     const head = lit ? new THREE.Color("#ffb171") : new THREE.Color("#8fdcf5");
     for (let k = 0; k < count; k++) {
@@ -150,7 +160,7 @@ function buildScene(model: Model, selected: string | null): Built {
         colors.set([c.r, c.g, c.b], i * 3);
       });
       geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-      const opacity = lit ? 1 : 0.85;
+      const opacity = lit ? 1 : faint;
       const material = edge.possible
         ? new THREE.LineDashedMaterial({ vertexColors: true, dashSize: 0.22, gapSize: 0.16, transparent: true, opacity, depthWrite: false, blending: THREE.AdditiveBlending })
         : new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity, depthWrite: false, blending: THREE.AdditiveBlending });
@@ -161,7 +171,7 @@ function buildScene(model: Model, selected: string | null): Built {
     // The arrowhead marks the used end, the place the arrow points at.
     const arrow = new THREE.Mesh(
       new THREE.ConeGeometry(0.07, 0.24, 10),
-      new THREE.MeshBasicMaterial({ color: lit ? WARM : "#8fdcf5" }),
+      new THREE.MeshBasicMaterial({ color: lit ? WARM : "#8fdcf5", transparent: true, opacity: lit ? 1 : Math.min(1, faint * 1.5) }),
     );
     arrow.position.copy(end.clone().addScaledVector(unit, -0.13));
     arrow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), unit);
@@ -508,10 +518,10 @@ function Flat({ model, selected, apiRef, onHover, onPick, onFrame }: FlatProps) 
   };
 
   return (
-    <div className="flat-box" ref={box}>
+    <div className="absolute inset-0" ref={box}>
       {w > 0 && (
         <svg
-          className="flat"
+          className="block cursor-grab touch-none"
           width={w}
           height={h}
           aria-hidden="true"
@@ -650,11 +660,11 @@ export default function MapView({ model, selected, fitSignal, onPick }: Props) {
   }, [model, frame, selected, hover]);
 
   if (!model || model.cells.length === 0) {
-    return <div className="map"><p className="map-note">Nothing to draw here.</p></div>;
+    return <div className={MAP}><p className={MAP_NOTE}>Nothing to draw here.</p></div>;
   }
 
   return (
-    <div className="map">
+    <div className={MAP}>
       {useFlat ? (
         <Flat
           model={model}
@@ -665,24 +675,24 @@ export default function MapView({ model, selected, fitSignal, onPick }: Props) {
           onFrame={frameCallback}
         />
       ) : (
-        <div className="stage-box">{stage}</div>
+        <div className="absolute inset-0 [&>div]:!size-full [&_canvas]:!size-full">{stage}</div>
       )}
-      <div className="labels" aria-hidden="true">
+      <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
         {placed.map((label) => (
-          <span key={label.id} className={label.rank >= 2 ? "label strong" : "label"} style={{ left: label.left, top: label.top }}>
+          <span key={label.id} className={label.rank >= 2 ? LABEL_STRONG : LABEL} style={{ left: label.left, top: label.top }}>
             {label.text}
           </span>
         ))}
       </div>
-      {useFlat && <p className="map-note">3D view is not available in this browser.</p>}
-      <div className="map-tools">
-        <button type="button" onClick={() => apiRef.current?.zoom(1.25)}>
+      {useFlat && <p className={MAP_NOTE}>3D view is not available in this browser.</p>}
+      <div className="absolute bottom-3.5 left-3.5 flex gap-1.5">
+        <button type="button" className={TOOL} onClick={() => apiRef.current?.zoom(1.25)}>
           Zoom in
         </button>
-        <button type="button" onClick={() => apiRef.current?.zoom(0.8)}>
+        <button type="button" className={TOOL} onClick={() => apiRef.current?.zoom(0.8)}>
           Zoom out
         </button>
-        <button type="button" onClick={() => apiRef.current?.fit()}>
+        <button type="button" className={TOOL} onClick={() => apiRef.current?.fit()}>
           Fit
         </button>
       </div>

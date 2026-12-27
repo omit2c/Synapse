@@ -18,11 +18,19 @@ import {
 } from "./api";
 import { fileModel, fileOf, folderModel, parentOf, shortName, traceModel, type Model, type Trace } from "./layout";
 import { fileSections, folderSections, Outline, pickerSections, reachLines, traceSections, type Row, type Section } from "./Outline";
-import { DetailPanel, type Block, type Detail } from "./Source";
+import { DetailPanel, PRIMARY, type Block, type Detail } from "./Source";
 
 const MapView = lazy(() => import("./Map"));
 
 const RELOADED = "The code changed. This view was reloaded.";
+
+// Class lists that repeat in this file.
+const BANNER = "m-0 flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-rule px-5 py-2 text-[13px] text-muted";
+const CENTER = "mx-auto grid max-w-[560px] content-start items-start justify-items-start gap-3 overflow-auto px-5 py-7";
+const STAGE = "relative grid min-h-0 max-tablet:grid-cols-[minmax(0,1fr)] max-tablet:grid-rows-[45%_minmax(0,1fr)] max-tablet:[grid-template-areas:'map'_'outline']";
+const STAGE_CLOSED = "grid-cols-[300px_minmax(0,1fr)] [grid-template-areas:'outline_map']";
+const STAGE_OPEN = "grid-cols-[300px_minmax(0,1fr)_420px] max-desk:grid-cols-[280px_minmax(0,1fr)_360px] [grid-template-areas:'outline_map_detail']";
+const DETAIL = "detail min-h-0 min-w-0 overflow-auto border-l border-rule bg-panel [grid-area:detail] max-tablet:absolute max-tablet:inset-x-0 max-tablet:bottom-0 max-tablet:z-[3] max-tablet:max-h-[62%] max-tablet:border-t max-tablet:border-l-0 max-tablet:shadow-[0_-12px_30px_rgba(0,0,0,0.5)]";
 
 type View = { c: string | null; in: string; at: string | null; trace: string | null };
 
@@ -410,12 +418,13 @@ export function App() {
         notes: info?.notes ?? [],
         gaps: info?.gaps ?? [],
         tracing: content.tracing,
+        subject: view.trace === view.at,
       };
     }
     const place = content.places.get(view.at);
     if (place) return { type: "place", id: view.at, kind: place.kind, group: place.group };
     return null;
-  }, [failedOpen, current, view.at, content, source, facts]);
+  }, [failedOpen, current, view.at, view.trace, content, source, facts]);
 
   const closeDetail = useCallback(() => {
     const previous = viewRef.current;
@@ -569,13 +578,14 @@ export function App() {
   const showRegister = !signedOut && status !== null && (checkouts.length === 0 || adding);
 
   return (
-    <div className="app">
-      <header className="top">
-        <span className="brand">Synapse</span>
+    <div className="grid h-full grid-rows-[auto_minmax(0,1fr)]">
+      <header className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-rule px-5 py-3 max-phone:px-3.5 max-phone:py-2.5">
+        <span className="mr-auto font-serif text-[30px]/none tracking-[-0.04em] max-phone:text-[26px]">Synapse</span>
         {current && !signedOut && (
-          <div className="search">
+          <div className="relative min-w-0 max-w-[420px] flex-[1_1_240px] max-phone:max-w-none max-phone:basis-full">
             <input
               ref={searchRef}
+              className="w-full rounded-md border border-rule bg-field px-2.5 py-[7px]"
               type="search"
               role="combobox"
               aria-label="Find a fact or path"
@@ -589,11 +599,12 @@ export function App() {
               onKeyDown={onSearchKey}
             />
             {hits.length > 0 && (
-              <ul className="results" role="listbox" id="results" aria-label="Search results">
+              <ul className="absolute top-full right-0 left-0 z-[5] mt-1 max-h-[50vh] overflow-auto rounded-md border border-rule bg-panel p-1" role="listbox" id="results" aria-label="Search results">
                 {hits.map((hit, index) => (
                   <li
                     key={hit.handle}
                     id={`result-${index}`}
+                    className="block cursor-pointer rounded border-l-2 border-transparent px-2 py-1.5 hover:bg-white/[0.04] aria-selected:border-l-accent aria-selected:bg-[rgba(255,164,82,0.12)]"
                     role="option"
                     aria-selected={index === active}
                     onMouseDown={(event) => {
@@ -601,20 +612,21 @@ export function App() {
                       choose(hit);
                     }}
                   >
-                    <span className="title">{shortName(hit.key)}</span>
-                    <span className="meta">
+                    <span className="block font-medium">{shortName(hit.key)}</span>
+                    <span className="block text-[12px] text-muted">
                       {hit.kind} · {hit.at}
                     </span>
                   </li>
                 ))}
               </ul>
             )}
-            {found && hits.length === 0 && <p className="results">{found.note}</p>}
+            {found && hits.length === 0 && <p className="absolute top-full right-0 left-0 z-[5] m-0 mt-1 rounded-md border border-rule bg-panel px-3 py-2 text-muted">{found.note}</p>}
           </div>
         )}
         {checkouts.length > 1 && current && (
           <select
             aria-label="Checkout"
+            className="rounded-md border border-rule bg-field px-2 py-1.5"
             value={current.id}
             onChange={(event) => navigate({ c: event.target.value, in: "", at: null, trace: null })}
           >
@@ -626,7 +638,7 @@ export function App() {
           </select>
         )}
         {failedCount > 0 && (
-          <button type="button" className="warn" onClick={() => setFailedOpen(true)}>
+          <button type="button" className="text-accent-ink" onClick={() => setFailedOpen(true)}>
             {failedCount} {failedCount === 1 ? "file" : "files"} failed
           </button>
         )}
@@ -637,39 +649,40 @@ export function App() {
         )}
       </header>
       {current?.index?.state === "indexing" && (
-        <div className="banner">
+        <div className={BANNER}>
           <span>
             Indexing {current.index.done} of {current.index.total} files
           </span>
-          <progress value={current.index.done} max={Math.max(current.index.total, 1)} />
+          <progress className="w-[180px] accent-accent" value={current.index.done} max={Math.max(current.index.total, 1)} />
         </div>
       )}
-      {current?.index?.state === "failed" && <p className="banner error">Indexing failed: {current.index.error}</p>}
-      {current && !current.index && !signedOut && <p className="banner muted">Waiting for the first index pass.</p>}
-      {problem && !signedOut && <p className="banner error">{problem}</p>}
+      {current?.index?.state === "failed" && <p className={BANNER}>Indexing failed: {current.index.error}</p>}
+      {current && !current.index && !signedOut && <p className={BANNER}>Waiting for the first index pass.</p>}
+      {problem && !signedOut && <p className={BANNER}>{problem}</p>}
 
       {signedOut && (
-        <main className="center">
-          <p>Signed out. Run <code>synapse login</code> and open the link it prints.</p>
+        <main className={CENTER}>
+          <p>Signed out. Run <code className="font-mono text-[12.5px]/[1.6] text-code-ink">synapse login</code> and open the link it prints.</p>
         </main>
       )}
-      {!signedOut && status === null && !problem && <main className="center"><p className="muted">Loading.</p></main>}
+      {!signedOut && status === null && !problem && <main className={CENTER}><p className="text-muted">Loading.</p></main>}
       {showRegister && (
-        <main className="center">
-          {checkouts.length === 0 && <p className="muted">No folder is registered yet.</p>}
+        <main className={CENTER}>
+          {checkouts.length === 0 && <p className="text-muted">No folder is registered yet.</p>}
           <Register onDone={registered} onCancel={checkouts.length > 0 ? () => setAdding(false) : undefined} />
         </main>
       )}
       {!signedOut && status !== null && !showRegister && current && (
-        <div className={detail ? "stage open" : "stage"}>
-          <div className="outline-pane">
+        <div className={`${STAGE} ${detail ? STAGE_OPEN : STAGE_CLOSED}`}>
+          <div className="min-h-0 min-w-0 overflow-auto border-r border-rule px-[18px] pt-4 pb-10 [grid-area:outline] max-tablet:border-t max-tablet:border-r-0 max-tablet:px-4 max-tablet:pt-3.5 max-phone:px-3.5">
             <nav aria-label="Breadcrumb">
-              <ol className="crumbs">
+              <ol className="mb-3 flex flex-wrap gap-x-1 gap-y-0.5 text-[13px] text-muted">
                 {crumbs.map((crumb, index) => {
                   const last = index === crumbs.length - 1 && !view.at;
                   return (
-                    <li key={`${index}-${crumb.path}`}>
+                    <li key={`${index}-${crumb.path}`} className="not-first:before:mr-1.5 not-first:before:text-dim not-first:before:content-['/']">
                       <a
+                        className="text-muted no-underline [overflow-wrap:anywhere] aria-[current=page]:text-ink"
                         href={hashOf({ c: view.c, in: crumb.path, at: null, trace: null })}
                         aria-current={last ? "page" : undefined}
                         onClick={(event) => {
@@ -684,17 +697,17 @@ export function App() {
                   );
                 })}
                 {view.at && content?.facts.has(view.at) && (
-                  <li>
-                    <a href={hashOf(view)} aria-current="page" onClick={(event) => event.preventDefault()}>
+                  <li className="not-first:before:mr-1.5 not-first:before:text-dim not-first:before:content-['/']">
+                    <a className="text-muted no-underline [overflow-wrap:anywhere] aria-[current=page]:text-ink" href={hashOf(view)} aria-current="page" onClick={(event) => event.preventDefault()}>
                       {shortName(view.at)}
                     </a>
                   </li>
                 )}
               </ol>
             </nav>
-            {notice && <p className="notice" role="status">{notice}</p>}
-            {loadError && <p className="error" role="alert">{loadError}</p>}
-            {!content && !loadError && <p className="muted">Loading the map.</p>}
+            {notice && <p className="m-0 mb-3 rounded-md border border-[rgba(255,164,82,0.4)] px-2.5 py-2 text-[13px] text-accent-ink" role="status">{notice}</p>}
+            {loadError && <p className="text-error" role="alert">{loadError}</p>}
+            {!content && !loadError && <p className="text-muted">Loading the map.</p>}
             {content && (
               <Outline
                 sections={content.sections}
@@ -707,14 +720,14 @@ export function App() {
               />
             )}
           </div>
-          <div className="map-pane">
-            <Suspense fallback={<p className="map-note">Loading the map.</p>}>
+          <div className="relative min-h-0 min-w-0 overflow-hidden [grid-area:map]">
+            <Suspense fallback={<p className="absolute top-3 left-4 text-[13px] text-muted">Loading the map.</p>}>
               <MapView model={content?.model ?? null} selected={view.at} fitSignal={fitSignal} onPick={onPick} />
             </Suspense>
-            <p className="map-help">{pointerHint}</p>
+            <p className="pointer-events-none absolute right-4 bottom-4 m-0 text-[12px] text-muted max-tablet:hidden">{pointerHint}</p>
           </div>
           {detail && (
-            <aside className="detail" aria-label="Details">
+            <aside className={DETAIL} aria-label="Details">
               <DetailPanel
                 detail={detail}
                 onClose={closeDetail}
@@ -761,12 +774,13 @@ function Register({ onDone, onCancel }: { onDone(checkout: Checkout): void; onCa
 
   return (
     <section className="register">
-      <h2>Add a folder</h2>
-      <p className="muted">Synapse indexes a folder on this computer. It does not run the project.</p>
-      <form onSubmit={submit}>
-        <label>
+      <h2 className="my-[0.83em] text-[21px] font-bold">Add a folder</h2>
+      <p className="text-muted">Synapse indexes a folder on this computer. It does not run the project.</p>
+      <form className="grid max-w-[460px] gap-3" onSubmit={submit}>
+        <label className="grid gap-1 text-[13px] text-muted">
           Folder
           <input
+            className="rounded-md border border-rule bg-field px-2.5 py-2 text-[14px] text-ink"
             value={root}
             onChange={(event) => setRoot(event.target.value)}
             placeholder="/path/to/project"
@@ -776,13 +790,13 @@ function Register({ onDone, onCancel }: { onDone(checkout: Checkout): void; onCa
             autoFocus
           />
         </label>
-        <label>
+        <label className="grid gap-1 text-[13px] text-muted">
           Workspace
-          <input value={workspace} onChange={(event) => setWorkspace(event.target.value)} autoComplete="off" spellCheck={false} />
+          <input className="rounded-md border border-rule bg-field px-2.5 py-2 text-[14px] text-ink" value={workspace} onChange={(event) => setWorkspace(event.target.value)} autoComplete="off" spellCheck={false} />
         </label>
-        {error && <p className="error" role="alert">{error}</p>}
-        <div className="actions">
-          <button type="submit" className="primary" disabled={sending}>
+        {error && <p className="text-error" role="alert">{error}</p>}
+        <div className="mt-1 flex flex-wrap items-center gap-x-3.5 gap-y-2">
+          <button type="submit" className={PRIMARY} disabled={sending}>
             Register
           </button>
           {onCancel && (
