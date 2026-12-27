@@ -2,7 +2,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rusqlite::{Connection, TransactionBehavior};
@@ -10,7 +10,10 @@ use serde::Serialize;
 
 // ponytail: one SQLite connection behind a mutex serializes every registry call.
 // Upgrade path: a small connection pool, since WAL readers do not block each other.
-const MIGRATIONS: [&str; 1] = [include_str!("../migrations/001_registry.sql")];
+const MIGRATIONS: [&str; 2] = [
+    include_str!("../migrations/001_registry.sql"),
+    include_str!("../migrations/002_graph.sql"),
+];
 
 const CHECKOUT_QUERY: &str = "SELECT c.id, c.project_id, c.root, w.name \
     FROM registration r \
@@ -52,7 +55,7 @@ pub enum ResolveError {
 }
 
 pub struct Registry {
-    pub(crate) conn: Mutex<Connection>,
+    conn: Mutex<Connection>,
     state_dir: PathBuf,
 }
 
@@ -83,11 +86,17 @@ impl Registry {
         }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         migrate(&mut conn)?;
         Ok(Registry {
             conn: Mutex::new(conn),
             state_dir: fs::canonicalize(state_dir)?,
         })
+    }
+
+    /// A panic while the lock was held rolled its transaction back, so the connection stays usable.
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -116,7 +125,7 @@ impl Registry {
         let root_text = root.to_str().ok_or(RegisterError::NonUtf8Root)?;
         let identity_text = identity.to_str().ok_or(RegisterError::NonUtf8Root)?;
 
-        let mut conn = self.conn.lock().expect("registry lock");
+        let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT OR IGNORE INTO workspace (name) VALUES (?1)",
@@ -186,7 +195,7 @@ impl Registry {
 
     /// One row per registration, sorted by root and then workspace.
     pub fn list(&self) -> Result<Vec<Checkout>, rusqlite::Error> {
-        let conn = self.conn.lock().expect("registry lock");
+        let conn = self.conn();
         let sql = format!("{CHECKOUT_QUERY} ORDER BY c.root, w.name");
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], checkout_row)?;

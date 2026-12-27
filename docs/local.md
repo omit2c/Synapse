@@ -12,7 +12,7 @@ Synapse runs as one local process that listens on `127.0.0.1` only. Registration
 
 Override it with `--state-dir DIR` or `SYNAPSE_STATE_DIR`. On Unix the directory is created with mode 0700. It holds:
 
-- `synapse.db`: the registry and browser tokens.
+- `synapse.db`: the registry, browser tokens, the file index and notes.
 - `credential`: the local bearer credential, mode 0600.
 - `service.lock`: held by a running `serve`.
 - `open.lock`: held for a moment while a command opens the database.
@@ -47,6 +47,39 @@ synapse status --json
 
 Status trusts `service.json` only while `service.lock` is held. After a crash or SIGKILL the lock is released and status reports `stopped`. Start `serve` again to replace the stale file.
 
+## Index
+
+The service indexes each registered checkout when it starts, when a checkout first appears (for example after `synapse init` in another terminal), when files change, and at least every five minutes. Passes run after 300 ms without events, or at most every 2 s during a long burst. Nothing in the project is executed.
+
+For now the index is a file inventory: each indexed file gets one row and no language analysis runs. `synapse status` shows each checkout's state:
+
+```text
+work    /home/dev/src/shop    <checkout id>
+  ready, 120 files, 0 stale, 1 failed
+  src/legacy.txt: file is larger than 2 MiB
+```
+
+A file is stale when its rows were not produced from its current content, for example after a failed analysis or write. A failed write is retried on the next pass, a failed analysis when the file or the analyzer changes. `failed` counts files with an error, and each is listed under its checkout. `synapse status --json` and `GET /api/status` carry the same figures in an `index` object, or `null` before the first pass starts.
+
+### Exclusions
+
+These are never indexed, whatever an ignore file says:
+
+- Directories named `.git`, `.hg`, `.svn`, `node_modules`, `bower_components`, `__pycache__`, `.gradle`, `Pods`, `DerivedData`, `.ssh`, `.aws`, `.gnupg`, `.docker` and `.kube`. Matching ignores case. Also any directory holding `CACHEDIR.TAG` or `pyvenv.cfg`.
+- Linked Git worktrees and other registered checkouts nested inside this one. Submodules stay in.
+- Secrets: `.env` and `.env.*` except `.example`, `.sample` and `.template`; `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore` and `*.kdbx`; SSH private keys; `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.htpasswd`, `.git-credentials`, `credentials` and `credentials.json`; `secrets.*` in YAML, JSON or TOML; `service-account*.json`; and any file with a `PRIVATE KEY` block.
+- Symbolic links, FIFOs and other non-regular files. Binary files, which have a NUL in their first 8 KB, get no row. Files over 2 MiB get an error row and no facts.
+
+`.gitignore` files are honored, including nested ones and negations, with or without Git. Parent directories' ignore files are not read, so a worktree inside an ignored folder still indexes. Add `.synapseignore` to any directory to exclude more, with the same syntax. It cannot bring back an always-excluded name, such as `.env`.
+
+### Rebuild
+
+```sh
+synapse rebuild [PATH] [--workspace NAME]
+```
+
+Deletes the checkout's file rows and index state, so a running service reads every file again within a second or so. Results already cached for the same content are reused, and notes stay.
+
 ## Sign in to the browser
 
 ```sh
@@ -64,12 +97,13 @@ Every `/api/*` request needs `Authorization: Bearer <credential>` or the session
 3. `/api/*` needs a valid credential or session, else 401.
 4. A cookie-authenticated write must carry `Origin`, else 403.
 
-Routes: `GET /api/status`, `POST /api/checkouts` (`{"root", "workspace"}`), `GET /api/resolve?path=&workspace=`. Responses send `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`.
+Routes: `GET /api/status` (each checkout carries its `index`), `POST /api/checkouts` (`{"root", "workspace"}`), `GET /api/resolve?path=&workspace=`. Responses send `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`.
 
 ## Recovery
 
 - **Service will not start with "already running".** Another `serve` holds the lock. Run `synapse status` to see its address. If `status` reports `stopped`, start again.
 - **Stale `service.json` after a crash.** Harmless. `status` ignores it, and the next `serve` overwrites it.
+- **Checkout shows `failed`.** Read the file lines under it. A missing or unreadable root keeps the old rows and retries on the next pass. A folder that cannot be read keeps its old rows, and the rest of the checkout still updates. After moving a checkout, register the new location with `synapse init`.
 - **Database newer than the binary.** `serve`, `init` and the other commands refuse with a schema version error and leave `synapse.db` unchanged. Use the newer binary.
 
 ## Reset the credential
@@ -84,4 +118,8 @@ This replaces `credential`, deletes every browser token and works while the serv
 
 - Loopback only and single user: anyone who can read the state directory owns the registry.
 - One SQLite connection behind a mutex serializes registry calls.
+- Indexing records file rows only. No symbols, edges or search results exist until analyzers arrive.
+- Search matches text of three or more characters.
+- Changes the OS does not report are picked up by the five-minute pass. A quick pass trusts size and mtime, so an edit that keeps both is seen only by a full pass.
+- The analysis cache is never pruned.
 - A path is an escape when a registered root it passes through does not contain the link target. A link into a nested checkout inside the same outer checkout is not an escape, and the nested checkout wins.

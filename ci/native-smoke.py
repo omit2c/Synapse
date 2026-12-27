@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Smoke test for a built synapse binary: init, serve, authenticated status,
-401 without a credential, restart and clean shutdown. Standard library only.
+"""Smoke test for a built synapse binary: init, serve, indexing to ready, an edit
+producing a new snapshot, authenticated status, 401 without a credential, restart
+and clean shutdown. Standard library only.
 
 Usage: native-smoke.py BINARY [STATE_DIR]
 Without STATE_DIR a fresh temporary directory is used and removed afterwards.
@@ -86,6 +87,44 @@ def stop(process, state):
         fail("service.json remains after clean shutdown")
 
 
+def wait_index(port, bearer, accept, what):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        status, body = request(port, "/api/status", bearer)
+        if status == 200:
+            entries = json.loads(body)["checkouts"]
+            index = next((entry["index"] for entry in entries if entry["workspace"] == "smoke"), None)
+            if index and accept(index):
+                return index
+        time.sleep(0.1)
+    fail(f"index did not reach {what}")
+
+
+def check_index(binary, state, source):
+    process, port = start(binary, state)
+    try:
+        with open(os.path.join(state, "credential"), encoding="utf-8") as handle:
+            bearer = handle.read().strip()
+        first = wait_index(
+            port,
+            bearer,
+            lambda index: index["state"] == "ready" and index["files"] == 1,
+            "ready with 1 file",
+        )
+        with open(os.path.join(source, "notes.txt"), "w", encoding="utf-8") as handle:
+            handle.write("edited\n")
+        wait_index(
+            port,
+            bearer,
+            lambda index: index["state"] == "ready"
+            and index["files"] == 2
+            and index["snapshot"] != first["snapshot"],
+            "a new snapshot after an edit",
+        )
+    finally:
+        stop(process, state)
+
+
 def check_running(binary, state):
     process, port = start(binary, state)
     try:
@@ -117,9 +156,10 @@ def main():
         with open(os.path.join(source, "README.md"), "w", encoding="utf-8") as handle:
             handle.write("# smoke\n")
         cli(binary, state, "init", source, "--workspace", "smoke")
+        check_index(binary, state, source)
         check_running(binary, state)
         check_running(binary, state)
-        print("smoke ok: init, serve, authenticated status, 401 without credential, restart, clean shutdown")
+        print("smoke ok: init, indexing and edit, serve, authenticated status, 401 without credential, restart, clean shutdown")
     finally:
         shutil.rmtree(source, ignore_errors=True)
         if created:

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
+use synapse::graph::IndexStatus;
 use synapse::registry::Registry;
 use synapse::{auth, service};
 
@@ -38,6 +39,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Drop a checkout's index so the service builds it again. Notes stay.
+    Rebuild {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        workspace: Option<String>,
+    },
     /// Print a one-time login URL for the running service.
     Login,
     /// Replace the local credential and end all browser sessions.
@@ -71,6 +79,17 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::Status { json } => status(&state_dir, json),
+        Command::Rebuild { path, workspace } => {
+            let registry = open(&state_dir)?;
+            let checkout = registry
+                .resolve(&path, workspace.as_deref())
+                .map_err(|error| error.to_string())?;
+            registry
+                .request_rebuild(&checkout.id)
+                .map_err(|error| error.to_string())?;
+            println!("rebuild requested for {}", checkout.root.display());
+            Ok(())
+        }
         Command::Login => {
             let port = service::running_port(&state_dir).ok_or("the service is not running")?;
             let code = open(&state_dir)?
@@ -94,8 +113,24 @@ fn open(state_dir: &Path) -> Result<Registry, String> {
 
 fn status(state_dir: &Path, json: bool) -> Result<(), String> {
     let port = service::running_port(state_dir);
-    let checkouts = open(state_dir)?.list().map_err(|error| error.to_string())?;
+    let registry = open(state_dir)?;
+    let checkouts = registry.list().map_err(|error| error.to_string())?;
+    let mut rows = Vec::new();
+    for checkout in checkouts {
+        let index = registry
+            .index_status(&checkout.id)
+            .map_err(|error| error.to_string())?;
+        rows.push((checkout, index));
+    }
     if json {
+        let checkouts: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(checkout, index)| {
+                let mut row = serde_json::json!(checkout);
+                row["index"] = serde_json::json!(index);
+                row
+            })
+            .collect();
         let value = serde_json::json!({
             "running": port.is_some(),
             "port": port,
@@ -108,15 +143,37 @@ fn status(state_dir: &Path, json: bool) -> Result<(), String> {
         Some(port) => println!("running at http://127.0.0.1:{port}"),
         None => println!("stopped"),
     }
-    for checkout in checkouts {
+    for (checkout, index) in rows {
         println!(
             "{}\t{}\t{}",
             checkout.workspace,
             checkout.root.display(),
             checkout.id
         );
+        println!("  {}", index_summary(index.as_ref()));
+        if let Some(index) = index {
+            if let Some(error) = &index.error {
+                println!("  error: {error}");
+            }
+            for file in &index.errors {
+                println!("  {}: {}", file.path, file.error);
+            }
+        }
     }
     Ok(())
+}
+
+fn index_summary(index: Option<&IndexStatus>) -> String {
+    match index {
+        None => "not indexed yet".to_string(),
+        Some(index) if index.state == "indexing" => {
+            format!("indexing {} of {} files", index.done, index.total)
+        }
+        Some(index) => format!(
+            "{}, {} files, {} stale, {} failed",
+            index.state, index.files, index.stale, index.failed
+        ),
+    }
 }
 
 fn default_state_dir() -> Result<PathBuf, String> {

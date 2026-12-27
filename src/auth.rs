@@ -17,7 +17,7 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
-fn random_hex() -> String {
+pub(crate) fn random_hex() -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("operating system randomness is unavailable");
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -80,7 +80,7 @@ impl Registry {
     /// Consumes a login code and returns a new session token, or None if the code is unknown, used or expired.
     pub fn redeem_login_code(&self, code: &str) -> rusqlite::Result<Option<String>> {
         let consumed: Option<String> = {
-            let conn = self.conn.lock().expect("registry lock");
+            let conn = self.conn();
             conn.query_row(
                 "DELETE FROM browser_token \
                  WHERE token = ?1 AND kind = 'code' AND expires_at > ?2 RETURNING token",
@@ -98,7 +98,7 @@ impl Registry {
     }
 
     pub fn session_is_valid(&self, token: &str) -> rusqlite::Result<bool> {
-        let conn = self.conn.lock().expect("registry lock");
+        let conn = self.conn();
         conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM browser_token \
              WHERE token = ?1 AND kind = 'session' AND expires_at > ?2)",
@@ -113,7 +113,7 @@ impl Registry {
         kind: &str,
         expires_at: i64,
     ) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().expect("registry lock");
+        let conn = self.conn();
         conn.execute(
             "DELETE FROM browser_token WHERE expires_at <= ?1",
             params![now()],
@@ -126,7 +126,7 @@ impl Registry {
     }
 
     fn revoke_browser_tokens(&self) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().expect("registry lock");
+        let conn = self.conn();
         conn.execute("DELETE FROM browser_token", [])?;
         Ok(())
     }
