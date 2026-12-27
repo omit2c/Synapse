@@ -70,7 +70,8 @@ type Content = {
   tracing: boolean;
 };
 
-type TraceData = { key: string; explore: Answer; impact: Answer };
+type MapData = { c: string; body: MapBody };
+type TraceData = { c: string; q: string; explore: Answer; impact: Answer };
 
 function emptyTrace(message: string): Content {
   return {
@@ -83,10 +84,10 @@ function emptyTrace(message: string): Content {
 }
 
 /** What the outline and the map show for the view. Null while its data is still on the way. */
-function contentOf(view: View, body: MapBody | null, traces: TraceData | null): Content | null {
-  const key = view.trace ? `${view.c}|trace|${view.trace}` : `${view.c}|in|${view.in}`;
+function contentOf(view: View, map: MapData | null, traces: TraceData | null): Content | null {
   if (view.trace) {
-    if (!traces) return null;
+    if (!traces || traces.c !== view.c || traces.q !== view.trace) return null;
+    const key = `${view.c}|trace|${view.trace}`;
     const { explore, impact } = traces;
     if (explore.items.length === 0) return emptyTrace("No fact has this name or key.");
     if (explore.items.every((item) => item.ambiguous && item.from === undefined)) {
@@ -101,11 +102,18 @@ function contentOf(view: View, body: MapBody | null, traces: TraceData | null): 
     const trace: Trace = traceModel(explore, impact, key);
     const facts = new Map<string, { node: Node; reach: string[] }>();
     for (const row of trace.rows) {
-      if (row.item) facts.set(row.key, { node: row.item, reach: reachLines(row.item) });
+      if (!row.item) continue;
+      // ponytail: the address selects by key, so a key in two files opens the first one listed.
+      const known = facts.get(row.key);
+      if (!known) facts.set(row.key, { node: row.item, reach: reachLines(row.item) });
+      else if (known.node.at === row.item.at) known.reach.push(...reachLines(row.item));
     }
     return { model: trace.model, sections: traceSections(trace, explore, impact), facts, places: new Map(), tracing: true };
   }
-  if (!body) return null;
+  // The map of the folder before is shown until the new one arrives, but never that of another checkout.
+  if (!map || map.c !== view.c) return null;
+  const body = map.body;
+  const key = `${view.c}|in|${body.within}`;
   if (body.items) {
     return {
       model: fileModel(body, key),
@@ -232,7 +240,7 @@ export function App() {
   }, [view.in]);
 
   const mapKey = current && !view.trace ? JSON.stringify([current.id, root, workspace, view.in, snapshot, reloads]) : null;
-  const [mapData, setMapData] = useState<{ key: string; body: MapBody } | null>(null);
+  const [mapData, setMapData] = useState<MapData | null>(null);
   const [mapError, setMapError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -244,7 +252,7 @@ export function App() {
         if (controller.signal.aborted) return;
         reloading.current = false;
         setMapError(null);
-        setMapData({ key: mapKey, body });
+        setMapData({ c: current.id, body });
         if (body.within !== within) {
           // A folder that holds one folder is shown as the folder inside it. Going up keeps climbing.
           const climb = climbing.current && within !== "" && body.within.startsWith(`${within}/`);
@@ -286,7 +294,7 @@ export function App() {
         if (controller.signal.aborted) return;
         reloading.current = false;
         setTraceError(null);
-        setTraceData({ key: traceKey, explore, impact });
+        setTraceData({ c: current.id, q: args.q, explore, impact });
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
@@ -302,14 +310,35 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [traceKey]);
 
-  const content = useMemo(
-    () => contentOf(view, mapData?.body ?? null, traceData),
-    [view, mapData, traceData],
-  );
+  const fresh = useMemo(() => contentOf(view, mapData, traceData), [view, mapData, traceData]);
+  // While a trace loads, the view it was opened from stays.
+  const [kept, setKept] = useState<{ c: string | null; content: Content } | null>(null);
+  useEffect(() => {
+    if (fresh) setKept({ c: view.c, content: fresh });
+  }, [fresh, view.c]);
+  const content = fresh ?? (kept && kept.c === view.c ? kept.content : null);
+  const settled = view.trace ? fresh !== null : mapData?.c === view.c && mapData.body.within === view.in;
 
   const selectedFact = view.at ? content?.facts.get(view.at) ?? null : null;
   const handle = selectedFact?.node.handle ?? null;
   const [source, setSource] = useState<{ handle: string; blocks: Block[]; more: string | null; error: string | null } | null>(null);
+
+  // A handle is good for one state of the code. Loading the view again brings new ones, but only once
+  // per state: until the index has caught up with an edit, new handles are refused as well.
+  const refused = useRef("");
+  const snapshotRef = useRef(snapshot);
+  useEffect(() => {
+    snapshotRef.current = snapshot;
+  }, [snapshot]);
+  const sourceProblem = useCallback((error: unknown): string => {
+    if (!(error instanceof ApiError && (error.status === 409 || error.status === 410))) return errorText(error);
+    const state = `${viewRef.current.c}|${viewRef.current.at}|${snapshotRef.current}`;
+    if (refused.current !== state) {
+      refused.current = state;
+      reload();
+    }
+    return "The code changed and is not indexed yet.";
+  }, [reload]);
 
   useEffect(() => {
     if (!handle) return;
@@ -322,19 +351,22 @@ export function App() {
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
-        if (error instanceof ApiError && (error.status === 409 || error.status === 410)) reload();
-        else setSource({ handle, blocks: [], more: null, error: errorText(error) });
+        setSource({ handle, blocks: [], more: null, error: sourceProblem(error) });
       });
     return () => controller.abort();
-  }, [handle, reload]);
+  }, [handle, sourceProblem]);
 
   const showMore = async () => {
-    if (!source?.more) return;
+    const more = source?.more;
+    if (!more) return;
+    // Another fact may be selected, or the button pressed twice, before the answer is here.
+    const add = (change: (previous: NonNullable<typeof source>) => typeof source) =>
+      setSource((previous) => (previous?.more === more ? change(previous) : previous));
     try {
-      const found = await get<Source>("expand", { handle: source.more, budget: 2000 });
-      setSource((previous) => (previous ? { ...previous, blocks: [...previous.blocks, blockOf(found)], more: found.next ?? null } : previous));
+      const found = await get<Source>("expand", { handle: more, budget: 2000 });
+      add((previous) => ({ ...previous, blocks: [...previous.blocks, blockOf(found)], more: found.next ?? null }));
     } catch (error) {
-      setSource((previous) => (previous ? { ...previous, error: errorText(error) } : previous));
+      add((previous) => ({ ...previous, error: sourceProblem(error) }));
     }
   };
 
@@ -354,12 +386,9 @@ export function App() {
           gaps: (answer.gaps ?? []).filter((gap) => gap.from === 0),
         });
       })
-      .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
-        if (error instanceof ApiError && (error.status === 409 || error.status === 410)) reload();
-      });
+      .catch(() => undefined); // The panel shows the source without them.
     return () => controller.abort();
-  }, [factKey, root, workspace, snapshot, reloads, reload]);
+  }, [factKey, root, workspace, snapshot, reloads]);
 
   const detail: Detail | null = useMemo(() => {
     if (failedOpen && current?.index) {
@@ -459,13 +488,14 @@ export function App() {
 
   // Search
   const [query, setQuery] = useState("");
-  const [hits, setHits] = useState<Node[]>([]);
+  const [found, setFound] = useState<{ hits: Node[]; note: string } | null>(null);
+  const hits = found?.hits ?? [];
   const [active, setActive] = useState(0);
 
   useEffect(() => {
     const text = query.trim();
     if (!current || text === "") {
-      setHits([]);
+      setFound(null);
       return;
     }
     const controller = new AbortController();
@@ -473,11 +503,12 @@ export function App() {
       get<Answer>("find", { path: root, workspace, q: text, budget: 2000 }, controller.signal)
         .then((answer) => {
           if (controller.signal.aborted) return;
-          setHits(answer.items);
+          const count = answer.items.length;
+          setFound({ hits: answer.items, note: count === 0 ? "No results" : `${count} ${count === 1 ? "result" : "results"}` });
           setActive(0);
         })
-        .catch(() => {
-          if (!controller.signal.aborted) setHits([]);
+        .catch((error: unknown) => {
+          if (!controller.signal.aborted) setFound({ hits: [], note: errorText(error) });
         });
     }, 200);
     return () => {
@@ -490,14 +521,14 @@ export function App() {
 
   const choose = (hit: Node) => {
     setQuery("");
-    setHits([]);
+    setFound(null);
     const file = fileOf(hit.at);
     if (hit.kind === "file") {
       climbing.current = false;
-      navigate({ in: file, at: null });
+      navigate({ in: file, at: null, trace: null });
       focusOn(null);
     } else {
-      navigate({ in: file, at: hit.key });
+      navigate({ in: file, at: hit.key, trace: null });
       focusOn(hit.key);
     }
   };
@@ -505,7 +536,7 @@ export function App() {
   const onSearchKey = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      setActive((index) => Math.min(index + 1, hits.length - 1));
+      setActive((index) => Math.max(0, Math.min(index + 1, hits.length - 1)));
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       setActive((index) => Math.max(index - 1, 0));
@@ -514,10 +545,11 @@ export function App() {
       choose(hits[active]);
     } else if (event.key === "Escape") {
       setQuery("");
-      setHits([]);
+      setFound(null);
     }
   };
 
+  const loadError = view.trace ? traceError : mapError;
   const failedCount = current?.index?.failed ?? 0;
   const crumbParts = view.in ? view.in.split("/") : [];
   const crumbs = [
@@ -560,7 +592,7 @@ export function App() {
               <ul className="results" role="listbox" id="results" aria-label="Search results">
                 {hits.map((hit, index) => (
                   <li
-                    key={hit.key}
+                    key={hit.handle}
                     id={`result-${index}`}
                     role="option"
                     aria-selected={index === active}
@@ -577,6 +609,7 @@ export function App() {
                 ))}
               </ul>
             )}
+            {found && hits.length === 0 && <p className="results">{found.note}</p>}
           </div>
         )}
         {checkouts.length > 1 && current && (
@@ -660,12 +693,13 @@ export function App() {
               </ol>
             </nav>
             {notice && <p className="notice" role="status">{notice}</p>}
-            {(mapError || traceError) && <p className="error" role="alert">{traceError ?? mapError}</p>}
-            {!content && !mapError && !traceError && <p className="muted">Loading the map.</p>}
+            {loadError && <p className="error" role="alert">{loadError}</p>}
+            {!content && !loadError && <p className="muted">Loading the map.</p>}
             {content && (
               <Outline
                 sections={content.sections}
                 selected={view.at}
+                settled={settled}
                 focus={focus}
                 onSelect={onSelectRow}
                 onOpen={onOpenRow}
@@ -700,7 +734,7 @@ export function App() {
         </div>
       )}
       <p className="sr-only" role="status">
-        {hits.length > 0 ? `${hits.length} results` : ""}
+        {found?.note}
       </p>
     </div>
   );

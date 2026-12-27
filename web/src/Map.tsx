@@ -12,6 +12,8 @@ const PALE = "#bdd1d6";
 const FIBRE = "#9fc0c9";
 const WARM = "#ffa452";
 const GROUND = "#07090a";
+/** The bright body of a cell, as a part of its radius. */
+const SOMA = 0.13;
 const GLIDE_MS = 250;
 
 export type Api = { zoom(factor: number): void; fit(): void };
@@ -53,7 +55,8 @@ function glowTexture(): THREE.CanvasTexture {
     if (context) {
       const gradient = context.createRadialGradient(64, 64, 0, 64, 64, 64);
       gradient.addColorStop(0, "rgba(255,255,255,0.9)");
-      gradient.addColorStop(0.25, "rgba(255,255,255,0.35)");
+      gradient.addColorStop(0.2, "rgba(255,255,255,0.32)");
+      gradient.addColorStop(0.5, "rgba(255,255,255,0.08)");
       gradient.addColorStop(1, "rgba(255,255,255,0)");
       context.fillStyle = gradient;
       context.fillRect(0, 0, 128, 128);
@@ -63,33 +66,44 @@ function glowTexture(): THREE.CanvasTexture {
   return glow;
 }
 
-/** Arms of a cell: as many as it holds, each branching twice, seeded from its id. */
-function armSegments(cell: Cell): number[] {
-  const out: number[] = [];
+/** How bright an arm is, from the outermost branch to the first. */
+const FADE = [0.16, 0.32, 0.6];
+
+/** Arms of a cell, seeded from its id. Each one bends, branches and gets fainter towards its ends. */
+function armGeometry(cell: Cell, tint: THREE.Color): THREE.BufferGeometry {
+  const points: number[] = [];
+  const colors: number[] = [];
   const next = random(hash(`${cell.id}|arms`));
-  const grow = (from: [number, number, number], heading: number, length: number, depth: number) => {
-    const steps = 4;
-    let previous = from;
-    let direction = heading;
-    for (let s = 1; s <= steps; s++) {
-      direction += (next() - 0.5) * 0.55;
-      const point: [number, number, number] = [
-        previous[0] + (Math.cos(direction) * length) / steps,
-        previous[1] + (Math.sin(direction) * length) / steps,
-        0,
-      ];
-      out.push(...previous, ...point);
-      if (depth > 0 && s === 2 && next() < 0.8) {
-        grow(point, direction + (next() < 0.5 ? 0.8 : -0.8), length * 0.45, depth - 1);
+  const noise = () => next() + next() - 1;
+  const grow = (from: THREE.Vector3, heading: number, tilt: number, length: number, depth: number) => {
+    const bend = noise() * 0.1;
+    let a = from;
+    for (let step = 0; step < 7; step++) {
+      heading += bend + noise() * 0.2;
+      tilt += noise() * 0.13;
+      const b = new THREE.Vector3(Math.cos(heading) * Math.cos(tilt), Math.sin(heading) * Math.cos(tilt), Math.sin(tilt))
+        .multiplyScalar(length / 7)
+        .add(a);
+      points.push(a.x, a.y, a.z, b.x, b.y, b.z);
+      for (const at of [step, step + 1]) {
+        const light = FADE[depth] * (1 - (0.4 * at) / 7);
+        colors.push(tint.r * light, tint.g * light, tint.b * light);
       }
-      previous = point;
+      if (depth > 0 && step === 3) grow(b, heading + noise() * 1.3, tilt, length * 0.5, depth - 1);
+      a = b;
     }
+    if (depth === 0) return;
+    grow(a, heading + noise() * 0.6, tilt, length * 0.7, depth - 1);
+    grow(a, heading + noise() * 1.5, tilt, length * 0.5, depth - 1);
   };
   for (let i = 0; i < cell.arms; i++) {
-    const heading = (i / cell.arms) * Math.PI * 2 + (next() - 0.5) * 0.6;
-    grow([0, 0, 0], heading, cell.radius * (2.6 + next() * 2.2), 2);
+    const heading = ((i + noise() * 0.35) / cell.arms) * Math.PI * 2;
+    grow(new THREE.Vector3(), heading, noise() * 0.6, cell.radius * (0.9 + next() * 0.9), 2);
   }
-  return out;
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(points, 3));
+  geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+  return geometry;
 }
 
 type Built = { group: THREE.Group; hits: THREE.Object3D[] };
@@ -99,30 +113,31 @@ function buildScene(model: Model, selected: string | null): Built {
   const group = new THREE.Group();
   const hits: THREE.Object3D[] = [];
   const cells = model.cells;
-  const hot = cells.findIndex((cell) => cell.id === selected);
+  // A trace of circular code shows one fact twice, so more than one cell can be the selected one.
+  const hot = new Set(cells.flatMap((cell, index) => (cell.id === selected ? [index] : [])));
   const near = new Set<number>();
   for (const edge of model.edges) {
-    if (edge.from === hot) near.add(edge.to);
-    if (edge.to === hot) near.add(edge.from);
+    if (hot.has(edge.from)) near.add(edge.to);
+    if (hot.has(edge.to)) near.add(edge.from);
   }
-  const alphaOf = (index: number) => (selected === null || index === hot || near.has(index) ? 1 : 0.38);
+  const alphaOf = (index: number) => (hot.size === 0 || hot.has(index) || near.has(index) ? 1 : 0.38);
 
   model.edges.forEach((edge) => {
     const a = cells[edge.from];
     const b = cells[edge.to];
-    const lit = edge.from === hot || edge.to === hot;
+    const lit = hot.has(edge.from) || hot.has(edge.to);
     const from = new THREE.Vector3(...a.pos);
     const to = new THREE.Vector3(...b.pos);
     const length = from.distanceTo(to);
     if (length < 1e-6) return;
     const unit = to.clone().sub(from).normalize();
-    const start = from.clone().addScaledVector(unit, a.radius * 0.5);
-    const end = to.clone().addScaledVector(unit, -b.radius * 1.05);
+    const start = from.clone().addScaledVector(unit, a.radius * SOMA);
+    const end = to.clone().addScaledVector(unit, -b.radius * 0.4 - 0.1);
     const side = new THREE.Vector3(-unit.y, unit.x, 0);
     // One fibre per doubling of the count, up to six. Dashed when the target is not certain.
     const count = Math.min(6, 1 + Math.floor(Math.log2(Math.max(1, edge.count))));
-    const tail = lit ? new THREE.Color("#7a4a2a") : new THREE.Color("#3b5359");
-    const head = lit ? new THREE.Color("#ffb171") : new THREE.Color("#a9cbd3");
+    const tail = lit ? new THREE.Color("#7a4a2a") : new THREE.Color("#2f6172");
+    const head = lit ? new THREE.Color("#ffb171") : new THREE.Color("#8fdcf5");
     for (let k = 0; k < count; k++) {
       const next = random(hash(`${a.id}>${b.id}#${k}`));
       const bend = ((next() * 2 - 1) * 0.3 + (k - (count - 1) / 2) * 0.22) * length;
@@ -135,7 +150,7 @@ function buildScene(model: Model, selected: string | null): Built {
         colors.set([c.r, c.g, c.b], i * 3);
       });
       geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-      const opacity = lit ? 0.95 : 0.62;
+      const opacity = lit ? 1 : 0.85;
       const material = edge.possible
         ? new THREE.LineDashedMaterial({ vertexColors: true, dashSize: 0.22, gapSize: 0.16, transparent: true, opacity, depthWrite: false, blending: THREE.AdditiveBlending })
         : new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity, depthWrite: false, blending: THREE.AdditiveBlending });
@@ -145,8 +160,8 @@ function buildScene(model: Model, selected: string | null): Built {
     }
     // The arrowhead marks the used end, the place the arrow points at.
     const arrow = new THREE.Mesh(
-      new THREE.ConeGeometry(0.11, 0.26, 10),
-      new THREE.MeshBasicMaterial({ color: lit ? WARM : "#dcebf7", transparent: true, opacity: lit ? 0.95 : 0.6, depthWrite: false }),
+      new THREE.ConeGeometry(0.07, 0.24, 10),
+      new THREE.MeshBasicMaterial({ color: lit ? WARM : "#8fdcf5" }),
     );
     arrow.position.copy(end.clone().addScaledVector(unit, -0.13));
     arrow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), unit);
@@ -154,7 +169,7 @@ function buildScene(model: Model, selected: string | null): Built {
   });
 
   cells.forEach((cell, index) => {
-    const isHot = index === hot;
+    const isHot = hot.has(index);
     const alpha = alphaOf(index) * (cell.kind === "outside" ? 0.55 : 1);
     const color = isHot ? WARM : PALE;
     const position = new THREE.Vector3(...cell.pos);
@@ -173,13 +188,13 @@ function buildScene(model: Model, selected: string | null): Built {
         map: glowTexture(),
         color,
         transparent: true,
-        opacity: (isHot ? 0.55 : 0.3) * alpha,
+        opacity: (isHot ? 0.5 : 0.24) * alpha,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
       }),
     );
     halo.position.copy(position);
-    halo.scale.setScalar(cell.radius * (isHot ? 11 : 8));
+    halo.scale.setScalar(cell.radius * (isHot ? 5 : 4));
     group.add(halo);
     const core = new THREE.Sprite(
       new THREE.SpriteMaterial({
@@ -192,25 +207,20 @@ function buildScene(model: Model, selected: string | null): Built {
       }),
     );
     core.position.copy(position);
-    core.scale.setScalar(cell.radius * 2.2);
+    core.scale.setScalar(cell.radius * 1.3);
     group.add(core);
     const soma = new THREE.Mesh(
-      new THREE.SphereGeometry(cell.radius * 0.3, 16, 12),
+      new THREE.SphereGeometry(cell.radius * SOMA, 16, 12),
       new THREE.MeshBasicMaterial({ color: isHot ? WARM : "#ffffff", transparent: true, opacity: alpha, depthWrite: false }),
     );
     soma.position.copy(position);
     group.add(soma);
-    const segments = armSegments(cell);
-    if (segments.length > 0) {
-      const geometry = new THREE.BufferGeometry();
-      geometry.setAttribute("position", new THREE.Float32BufferAttribute(segments, 3));
-      const arms = new THREE.LineSegments(
-        geometry,
-        new THREE.LineBasicMaterial({ color, transparent: true, opacity: (isHot ? 0.95 : 0.6) * alpha, depthWrite: false, blending: THREE.AdditiveBlending }),
-      );
-      arms.position.copy(position);
-      group.add(arms);
-    }
+    const arms = new THREE.LineSegments(
+      armGeometry(cell, new THREE.Color(color)),
+      new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: alpha, depthWrite: false, blending: THREE.AdditiveBlending }),
+    );
+    arms.position.copy(position);
+    group.add(arms);
     // An invisible sphere that catches the pointer.
     const hit = new THREE.Mesh(
       new THREE.SphereGeometry(cell.radius * 1.15, 10, 8),
@@ -240,9 +250,8 @@ type Tween = { from: THREE.Vector3; fromTarget: THREE.Vector3; to: THREE.Vector3
 function frameFor(bounds: Bounds, aspect: number, fov: number) {
   const cx = (bounds.minX + bounds.maxX) / 2;
   const cy = (bounds.minY + bounds.maxY) / 2;
-  // The arms reach out past the centres, so the frame leaves room for them.
-  const halfH = (bounds.maxY - bounds.minY) / 2 + 2.6;
-  const halfW = (bounds.maxX - bounds.minX) / 2 + 2.6;
+  const halfH = (bounds.maxY - bounds.minY) / 2;
+  const halfW = (bounds.maxX - bounds.minX) / 2;
   const t = Math.tan(fov / 2);
   const distance = Math.max(halfH / t, halfW / (t * aspect)) * 1.08 + 1;
   return {
@@ -402,7 +411,7 @@ function Scene({ model, selected, apiRef, onHover, onPick, onFrame, onLost }: Sc
       const world = new THREE.Vector3(...cell.pos);
       const screen = world.clone().project(camera);
       const depth = -world.clone().applyMatrix4(camera.matrixWorldInverse).z;
-      const pixels = (cell.radius * size.height) / (2 * Math.tan(fov / 2) * Math.max(depth, 0.1));
+      const pixels = (cell.radius * SOMA * size.height) / (2 * Math.tan(fov / 2) * Math.max(depth, 0.1));
       return [((screen.x + 1) / 2) * size.width, ((1 - screen.y) / 2) * size.height, pixels];
     });
     onFrame({ w: size.width, h: size.height, points });
@@ -549,7 +558,7 @@ function Flat({ model, selected, apiRef, onHover, onPick, onFrame }: FlatProps) 
             }
             const hot = cell.id === selected;
             return (
-              <g key={cell.id}>
+              <g key={cell.id + index}>
                 <circle cx={x} cy={y} r={r * 2.2} fill={hot ? WARM : PALE} opacity={hot ? 0.18 : 0.08} pointerEvents="none" />
                 <circle
                   data-id={cell.id}
@@ -630,7 +639,7 @@ export default function MapView({ model, selected, fitSignal, onPick }: Props) {
   const placed = useMemo<Placed[]>(() => {
     if (!model || !frame || frame.points.length !== model.cells.length) return [];
     const spots: Spot[] = model.cells.map((cell, index) => ({
-      id: cell.id,
+      id: `${index}`,
       text: cell.label,
       x: frame.points[index][0],
       y: frame.points[index][1],

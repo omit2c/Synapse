@@ -17,8 +17,8 @@ export type Row = {
 
 export type Section = { heading: string; rows: Row[]; text?: string[] };
 
-function plural(count: number, word: string): string {
-  return `${count} ${word}${count === 1 ? "" : "s"}`;
+function plural(count: number, one: string, many = `${one}s`): string {
+  return `${count} ${count === 1 ? one : many}`;
 }
 
 function linkLines(links: Link[], index: number, name: (index: number) => string): string[] {
@@ -39,7 +39,7 @@ export function folderSections(body: MapBody): Section[] {
   const inside: Row[] = groups.map((group, index) => {
     const parts = group.kind === "folder" ? [plural(group.files, "file")] : [];
     parts.push(plural(group.facts, "fact"));
-    if (group.gaps > 0) parts.push(`${group.gaps} gaps`);
+    if (group.gaps > 0) parts.push(plural(group.gaps, "gap"));
     if (group.unresolved > 0) parts.push(`${group.unresolved} unresolved`);
     return {
       key: group.id,
@@ -57,7 +57,7 @@ export function folderSections(body: MapBody): Section[] {
     lines: linkLines(body.links, groups.length + k, name),
   }));
   const text: string[] = [];
-  if ((body.omitted.groups ?? 0) > 0) text.push(`${plural(body.omitted.groups ?? 0, "entry")} not shown.`);
+  if ((body.omitted.groups ?? 0) > 0) text.push(`${plural(body.omitted.groups ?? 0, "folder or file", "folders or files")} not shown.`);
   if ((body.omitted.empty ?? 0) > 0) {
     text.push(`${plural(body.omitted.empty ?? 0, "file")} with nothing to show ${body.omitted.empty === 1 ? "is" : "are"} not listed.`);
   }
@@ -180,6 +180,8 @@ export function pickerSections(items: Node[]): Section[] {
 type Props = {
   sections: Section[];
   selected: string | null;
+  /** The rows are those of the current view, not of the one before it. */
+  settled: boolean;
   focus: { key: string | null; tick: number };
   onSelect(row: Row): void;
   onOpen(row: Row): void;
@@ -191,31 +193,21 @@ function options(list: HTMLElement | null): HTMLElement[] {
   return [...list.querySelectorAll<HTMLElement>('[role="option"]:not([aria-disabled="true"])')];
 }
 
-export function Outline({ sections, selected, focus, onSelect, onOpen, onBack }: Props) {
+export function Outline({ sections, selected, settled, focus, onSelect, onOpen, onBack }: Props) {
   const list = useRef<HTMLDivElement>(null);
   const rows = sections.flatMap((section) => section.rows);
   const enabled = rows.filter((row) => !row.disabled);
   const tabStop = selected !== null && enabled.some((row) => row.key === selected) ? selected : enabled[0]?.key;
 
-  // Moves focus when the page asks for it (after going up, entering a folder, or choosing a search result).
-  // The rows for a new folder arrive later, so a request waits until the rows change from the ones
-  // on the page when it was made. Focusing earlier would land on a row that is about to be replaced.
-  const signature = rows.map((row) => row.key).join("\n");
-  const pending = useRef<string | null>(null);
+  // Moves focus when the page asks for it: after going up, entering a folder, choosing a search
+  // result or closing the details. The rows of a new view arrive later, so the request waits for them.
+  const done = useRef(focus.tick);
   useEffect(() => {
-    if (focus.tick !== 0) pending.current = signature;
-    // Only a new request starts a wait; the rows changing alone must not.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focus.tick]);
-  useEffect(() => {
-    if (pending.current === null || pending.current === signature) return;
-    const wanted = focus.key ?? selected ?? enabled[0]?.key;
-    const found = options(list.current).find((el) => el.dataset.key === wanted);
-    if (found) {
-      found.focus();
-      pending.current = null;
-    }
-  });
+    if (!settled || done.current === focus.tick) return;
+    done.current = focus.tick;
+    const all = options(list.current);
+    (all.find((el) => el.dataset.key === (focus.key ?? selected)) ?? all[0])?.focus();
+  }, [settled, focus, selected]);
 
   const rowOf = (el: HTMLElement) => enabled.find((row) => row.key === el.dataset.key);
 
@@ -269,9 +261,9 @@ export function Outline({ sections, selected, focus, onSelect, onOpen, onBack }:
             <h2>{section.heading}</h2>
             {section.rows.length > 0 && (
               <ul role="listbox" aria-label={section.heading}>
-                {section.rows.map((row) => (
+                {section.rows.map((row, index) => (
                   <li
-                    key={row.key}
+                    key={index}
                     role="option"
                     data-key={row.key}
                     aria-selected={row.key === selected}
@@ -283,8 +275,8 @@ export function Outline({ sections, selected, focus, onSelect, onOpen, onBack }:
                   >
                     <span className="title">{row.title}</span>
                     {row.meta && <span className="meta">{row.meta}</span>}
-                    {row.lines?.map((line, index) => (
-                      <span className="line" key={index}>
+                    {row.lines?.map((line, at) => (
+                      <span className="line" key={at}>
                         {line}
                       </span>
                     ))}

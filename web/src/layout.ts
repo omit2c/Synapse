@@ -21,7 +21,7 @@ export type Cell = {
 
 export type Edge = { from: number; to: number; count: number; possible: boolean };
 
-/** `view` names the place the model is for, so the map frames it once per view. */
+/** `view` names the place the model shows, so the map frames it once per place. */
 export type Model = { view: string; cells: Cell[]; edges: Edge[]; bounds: Bounds };
 
 export function hash(text: string): number {
@@ -69,66 +69,62 @@ export function fileOf(at: string): string {
   return at.slice(0, at.lastIndexOf(":"));
 }
 
-// Force layout: linked places pull together, every pair pushes apart, z is flattened.
+// Force layout in the plane: linked places pull together, every pair pushes apart, and large cells keep
+// more room around them. Depth is a small seeded offset, so no cell hides behind another.
 const STEPS = 240;
 const REST = 2.6;
 const SPRING = 0.4;
-const REPEL = 1.2;
-const FLAT = 0.33;
+const REPEL = 0.7;
+/** Keeps places without links near the rest. */
+const PULL = 0.08;
 
-function relax(ids: string[], links: Link[]): Vec[] {
+function relax(ids: string[], sizes: number[], links: Link[]): Vec[] {
   const n = ids.length;
   const spread = Math.sqrt(Math.max(n, 1)) * REST;
   const pos: Vec[] = ids.map((id) => {
     const next = random(hash(id));
-    return [(next() - 0.5) * 2 * spread, (next() - 0.5) * 2 * spread, (next() - 0.5) * 2 * REST * FLAT];
+    return [(next() - 0.5) * 2 * spread, (next() - 0.5) * 2 * spread, (next() - 0.5) * REST];
   });
   for (let step = 0; step < STEPS; step++) {
     const heat = 1 - step / STEPS;
-    const force: Vec[] = pos.map(() => [0, 0, 0]);
+    const force = pos.map(([x, y]) => [-x * PULL, -y * PULL]);
+    // Moves a and b along the line between them: apart when the strength is positive.
+    const act = (a: number, b: number, strength: (distance: number) => number) => {
+      const x = pos[a][0] - pos[b][0];
+      const y = pos[a][1] - pos[b][1];
+      const distance = Math.max(Math.hypot(x, y), 0.05);
+      const f = strength(distance) / distance;
+      force[a][0] += x * f;
+      force[a][1] += y * f;
+      force[b][0] -= x * f;
+      force[b][1] -= y * f;
+    };
     for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {
-        const d: Vec = [pos[i][0] - pos[j][0], pos[i][1] - pos[j][1], pos[i][2] - pos[j][2]];
-        const dist = Math.max(Math.hypot(d[0], d[1], d[2]), 0.05);
-        const push = REPEL / (dist * dist);
-        for (let k = 0; k < 3; k++) {
-          const f = (d[k] / dist) * push;
-          force[i][k] += f;
-          force[j][k] -= f;
-        }
+        act(i, j, (distance) => (REPEL * (1 + 2 * sizes[i]) * (1 + 2 * sizes[j])) / (distance * distance));
       }
     }
-    for (const link of links) {
-      const d: Vec = [0, 0, 0];
-      for (let k = 0; k < 3; k++) d[k] = pos[link.to][k] - pos[link.from][k];
-      const dist = Math.max(Math.hypot(d[0], d[1], d[2]), 0.05);
-      const pull = (dist - REST) * SPRING * (1 + 0.5 * Math.log2(1 + link.count));
-      for (let k = 0; k < 3; k++) {
-        const f = (d[k] / dist) * pull;
-        force[link.from][k] += f;
-        force[link.to][k] -= f;
-      }
+    for (const { from, to, count } of links) {
+      const rest = REST + sizes[from] + sizes[to];
+      act(from, to, (distance) => (rest - distance) * SPRING * (1 + 0.5 * Math.log2(1 + count)));
     }
     for (let i = 0; i < n; i++) {
-      for (let k = 0; k < 3; k++) {
-        const pull = force[i][k] - pos[i][k] * 0.01;
-        const move = Math.max(-0.8, Math.min(0.8, pull * heat * (k === 2 ? FLAT : 1)));
-        pos[i][k] += move;
-      }
+      for (const k of [0, 1]) pos[i][k] += Math.max(-0.8, Math.min(0.8, force[i][k] * heat));
     }
   }
   return pos;
 }
 
 /** Shown places first, relaxed. Places outside sit on a ring, in the order of the places they link to. */
-function place(shown: string[], outside: string[], links: Link[]): Vec[] {
+function place(shown: string[], sizes: number[], outside: string[], links: Link[]): Vec[] {
   const n = shown.length;
   const inner = relax(
     shown,
+    sizes,
     links.filter((link) => link.from < n && link.to < n),
   );
   let reach = 2;
-  for (const p of inner) reach = Math.max(reach, Math.hypot(p[0], p[1]));
+  inner.forEach((p, i) => (reach = Math.max(reach, Math.hypot(p[0], p[1]) + 2 * sizes[i])));
   const angle = outside.map((id, k) => {
     let x = 0;
     let y = 0;
@@ -147,23 +143,24 @@ function place(shown: string[], outside: string[], links: Link[]): Vec[] {
   order.forEach((k, rank) => {
     const a =
       outside.length === 1 ? angle[k] : -Math.PI + ((rank + 0.5) * 2 * Math.PI) / outside.length;
-    rim[k] = [Math.cos(a) * (reach + 3), Math.sin(a) * (reach + 3), 0];
+    rim[k] = [Math.cos(a) * (reach + 2), Math.sin(a) * (reach + 2), 0];
   });
   return [...inner, ...rim];
 }
 
+/** How far the arms of a cell reach, in radii. */
+const REACH = 3.2;
+
+function radiusOf(kind: Kind, facts = 0): number {
+  if (kind === "outside") return 0.24;
+  if (kind === "stop") return 0.2;
+  return kind === "fact" ? 0.42 : 0.36 + 0.15 * Math.log2(1 + facts);
+}
+
 function cell(id: string, kind: Kind, label: string, facts: number, pos: Vec, hub = false): Cell {
-  const log = Math.log2(1 + facts);
-  const base =
-    kind === "outside"
-      ? 0.24
-      : kind === "stop"
-        ? 0.2
-        : kind === "fact"
-          ? 0.42
-          : 0.36 + 0.15 * log;
-  const arms =
-    kind === "outside" ? 3 : kind === "stop" ? 0 : kind === "fact" ? 5 : Math.min(24, Math.max(2, facts));
+  const base = radiusOf(kind, facts);
+  // A folder or file has an arm per fact. The others get theirs from their links, in `finish`.
+  const arms = kind === "folder" || kind === "file" ? Math.min(16, Math.max(3, facts)) : 0;
   return { id, kind, label: clip(label), facts, radius: hub ? base * 1.5 : base, arms, hub, pos };
 }
 
@@ -172,14 +169,19 @@ function edgeOf(link: Link): Edge {
 }
 
 function finish(view: string, cells: Cell[], edges: Edge[]): Model {
-  const bounds: Bounds = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
-  cells.forEach((c, i) => {
-    const [x, y] = c.pos;
-    if (i === 0 || x < bounds.minX) bounds.minX = x;
-    if (i === 0 || x > bounds.maxX) bounds.maxX = x;
-    if (i === 0 || y < bounds.minY) bounds.minY = y;
-    if (i === 0 || y > bounds.maxY) bounds.maxY = y;
-  });
+  for (const edge of edges) {
+    for (const end of [cells[edge.from], cells[edge.to]]) {
+      if (end.kind === "fact" || end.kind === "outside") end.arms = Math.min(9, Math.max(3, end.arms + 1));
+    }
+  }
+  const bounds: Bounds = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+  for (const { pos: [x, y], radius } of cells) {
+    const reach = radius * REACH;
+    bounds.minX = Math.min(bounds.minX, x - reach);
+    bounds.maxX = Math.max(bounds.maxX, x + reach);
+    bounds.minY = Math.min(bounds.minY, y - reach);
+    bounds.maxY = Math.max(bounds.maxY, y + reach);
+  }
   return { view, cells, edges, bounds };
 }
 
@@ -188,6 +190,7 @@ export function folderModel(body: MapBody, view: string): Model {
   const groups: Group[] = body.groups ?? [];
   const pos = place(
     groups.map((g) => g.id),
+    groups.map((g) => radiusOf(g.kind, g.facts)),
     body.outside,
     body.links,
   );
@@ -205,6 +208,7 @@ export function fileModel(body: MapBody, view: string): Model {
   const items = body.items ?? [];
   const pos = place(
     items.map((item) => item.key),
+    items.map(() => radiusOf("fact")),
     body.outside,
     body.links,
   );
@@ -226,25 +230,27 @@ export type TraceRow = {
 
 export type Trace = { rows: TraceRow[]; model: Model; gaps: Gap[] };
 
-const COLUMN = 4.4;
+const COLUMN = 4;
 const ROW = 2.1;
 
 /**
  * The subject in the middle. What it uses runs to the right by depth, what uses it runs to the left.
- * Each column is ordered by the position of its parents, so lines rarely cross.
+ * Each column is ordered by the position of its parents, so lines rarely cross. A fact that is on both
+ * sides, as in circular code, is shown on both.
  */
 export function traceModel(explore: Answer, impact: Answer | null, view: string): Trace {
   const rows: TraceRow[] = [];
-  const seen = new Map<string, number>();
+  // One key can be in two files, so the place is part of the identity.
+  const place = (item: Node) => `${item.key}\u0000${item.at}`;
   const subject = explore.items[0];
   rows.push({ key: subject.key, side: "subject", depth: 0, parent: -1, item: subject });
-  seen.set(subject.key, 0);
 
   const walk = (answer: Answer, side: "uses" | "usedBy") => {
+    const seen = new Map([[place(subject), 0]]);
     const slot: number[] = [0];
     answer.items.forEach((item, index) => {
       if (index === 0) return;
-      const known = seen.get(item.key);
+      const known = seen.get(place(item));
       if (known !== undefined) {
         slot[index] = known;
         return;
@@ -252,7 +258,7 @@ export function traceModel(explore: Answer, impact: Answer | null, view: string)
       const from = item.from !== undefined && item.from < index ? item.from : 0;
       const parent = slot[from];
       rows.push({ key: item.key, side, depth: rows[parent].depth + 1, parent, item });
-      seen.set(item.key, rows.length - 1);
+      seen.set(place(item), rows.length - 1);
       slot[index] = rows.length - 1;
     });
     for (const stop of answer.unresolved ?? []) {
@@ -271,6 +277,13 @@ export function traceModel(explore: Answer, impact: Answer | null, view: string)
 
   const ys: number[] = rows.map(() => 0);
   const deepest = Math.max(0, ...rows.map((row) => row.depth));
+  const sizes = new Map<string, number>();
+  for (const row of rows) sizes.set(`${row.side}${row.depth}`, (sizes.get(`${row.side}${row.depth}`) ?? 0) + 1);
+  const tallest = Math.max(...sizes.values());
+  // A long chain is wide and flat, so its rows spread out, and every other column sits lower: its
+  // labels then find room.
+  const width = deepest * COLUMN * (impact && impact.items.length > 1 ? 2 : 1);
+  const gap = Math.min(ROW * 3, Math.max(ROW, (width * 0.5) / tallest));
   for (let depth = 1; depth <= deepest; depth++) {
     for (const side of ["uses", "usedBy"] as const) {
       const column = rows
@@ -278,7 +291,7 @@ export function traceModel(explore: Answer, impact: Answer | null, view: string)
         .filter((index) => rows[index].side === side && rows[index].depth === depth);
       column.sort((a, b) => ys[rows[a].parent] - ys[rows[b].parent] || a - b);
       column.forEach((index, rank) => {
-        ys[index] = (rank - (column.length - 1) / 2) * ROW;
+        ys[index] = (rank - (column.length - 1) / 2) * gap - (depth % 2) * gap * 0.3;
       });
     }
   }
@@ -326,7 +339,8 @@ export function placeLabels(
   measure: (text: string) => number,
 ): Placed[] {
   const order = [...spots].sort((a, b) => b.rank - a.rank || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const taken: { l: number; t: number; r: number; b: number }[] = [];
+  // A label never covers a cell either: it would read as the name of that one.
+  const taken = spots.map(({ x, y, r }) => ({ l: x - r, t: y - r, r: x + r, b: y + r }));
   const placed: Placed[] = [];
   for (const spot of order) {
     const w = measure(spot.text) + 12;
