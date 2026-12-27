@@ -30,8 +30,13 @@ pub trait Analyzer: Send + Sync {
         false
     }
     /// The analyzer to use in a checkout with these configuration files, sorted by path. Its stamp
-    /// must cover everything it took from them, so that a changed setting reanalyzes.
-    fn configure(&self, _files: &[(String, Vec<u8>)]) -> Option<Box<dyn Analyzer>> {
+    /// must cover everything it took from them, so that a changed setting reanalyzes. `paths` are
+    /// all files of the checkout, for settings that depend on which files exist.
+    fn configure(
+        &self,
+        _files: &[(String, Vec<u8>)],
+        _paths: &[&str],
+    ) -> Option<Box<dyn Analyzer>> {
         None
     }
 }
@@ -139,9 +144,13 @@ pub fn reconcile(
         params![checkout.id, candidates.len() as i64],
     )?;
 
+    let paths: Vec<&str> = candidates.iter().map(|found| found.rel.as_str()).collect();
     let configured: Vec<_> = analyzers
         .iter()
-        .map(|analyzer| analyzer.configure(&configuration(checkout, &candidates, &**analyzer)))
+        .map(|analyzer| {
+            let files = configuration(checkout, &candidates, &**analyzer);
+            analyzer.configure(&files, &paths)
+        })
         .collect();
     let analyzers: Vec<&dyn Analyzer> = analyzers
         .iter()
