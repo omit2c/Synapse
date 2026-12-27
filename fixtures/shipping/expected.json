@@ -1,0 +1,208 @@
+{
+  "facts": [
+    ["fiori:app/webapp", "app", "app/webapp/manifest.json:1-38"],
+    ["fiori:app/webapp#MAINSERVICE", "data-source", "app/webapp/manifest.json:7-13"],
+    ["fiori:app/webapp#LEGACYSERVICE", "data-source", "app/webapp/manifest.json:14-17"],
+    ["fiori:app/webapp#PARTNERFEED", "data-source", "app/webapp/manifest.json:18-21"],
+    ["fiori:app/webapp#model:", "model", "app/webapp/manifest.json:26-31"],
+    ["fiori:app/webapp#model:I18N", "model", "app/webapp/manifest.json:32-35"],
+    ["sap:ERP/SRVB//ACME/UI_SHIPMENT_O4", "service-binding", "erp/#acme#ui_shipment_o4.srvb.xml:1-40"],
+    ["sap:ERP/SRVD//ACME/UI_SHIPMENT", "service", "erp/#acme#ui_shipment.srvd.srvdsrv:2-5"],
+    ["sap:ERP/SRVD//ACME/UI_SHIPMENT#SHIPMENT", "exposure", "erp/#acme#ui_shipment.srvd.srvdsrv:3-3"],
+    ["sap:ERP/SRVD//ACME/UI_SHIPMENT#CARRIER", "exposure", "erp/#acme#ui_shipment.srvd.srvdsrv:4-4"],
+    ["sap:ERP/DATA//ACME/C_SHIPMENT", "cds-view", "erp/#acme#c_shipment.ddls.asddls:5-13"],
+    ["sap:ERP/DATA//ACME/R_SHIPMENT", "cds-view", "erp/#acme#r_shipment.ddls.asddls:4-14"],
+    ["sap:ERP/DATA/ZRSHIPMENT", "sql-view", "erp/#acme#r_shipment.ddls.asddls:1-1"],
+    ["sap:ERP/DATA/ZSHIPMENT", "table", "erp/zshipment.tabl.xml:1-21"],
+    ["sap:ERP/BDEF//ACME/R_SHIPMENT", "behavior", "erp/#acme#r_shipment.bdef.asbdef:1-21"],
+    ["sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT", "entity-behavior", "erp/#acme#r_shipment.bdef.asbdef:4-21"],
+    ["sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT", "action", "erp/#acme#r_shipment.bdef.asbdef:16-16"],
+    ["sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~RECALCFREIGHT", "action", "erp/#acme#r_shipment.bdef.asbdef:17-17"],
+    ["sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~SETSHIPMENTNUMBER", "determination", "erp/#acme#r_shipment.bdef.asbdef:19-19"],
+    ["sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~VALIDATECARRIER", "validation", "erp/#acme#r_shipment.bdef.asbdef:20-20"],
+    ["sap:ERP/BDEF//ACME/C_SHIPMENT", "behavior", "erp/#acme#c_shipment.bdef.asbdef:1-11"],
+    ["sap:ERP/BDEF//ACME/C_SHIPMENT#SHIPMENT", "entity-behavior", "erp/#acme#c_shipment.bdef.asbdef:4-11"],
+    ["sap:ERP/BDEF//ACME/C_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT", "behavior-use", "erp/#acme#c_shipment.bdef.asbdef:10-10"],
+    ["sap:ERP/CLAS//ACME/BP_SHIPMENT", "class", "erp/#acme#bp_shipment.clas.abap:5-6"],
+    ["sap:ERP/CLAS/ZCL_SHIPMENT_UTIL", "class", "erp/zcl_shipment_util.clas.abap:8-12"],
+    ["sap:ERP/CLAS/ZCL_SHIPMENT_UTIL#CALCULATE", "method", "erp/zcl_shipment_util.clas.abap:9-11"],
+    ["sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT", "handler", "erp/#acme#bp_shipment.clas.locals_imp.abap:18-31"],
+    ["sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~RECALCFREIGHT", "handler", "erp/#acme#bp_shipment.clas.locals_imp.abap:33-36"],
+    ["sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~SETSHIPMENTNUMBER", "handler", "erp/#acme#bp_shipment.clas.locals_imp.abap:38-42"],
+    ["sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~VALIDATECARRIER", "handler", "erp/#acme#bp_shipment.clas.locals_imp.abap:44-47"],
+    ["sap:ERP/CLAS//ACME/BP_SHIPMENT#LHC_SHIPMENT=>FREIGHTOF", "method", "erp/#acme#bp_shipment.clas.locals_imp.abap:49-52"],
+    ["sap:CRM/DATA/ZSHIPMENT", "table", "crm/(acme)zshipment.tabl.ddic:3-7"],
+    ["sap:CRM/SRVB//ACME/UI_SHIPMENT_O4", "service-binding", "crm/(acme)ui_shipment_o4.srvb.json:1-20"],
+    ["sap:CRM/SRVD//ACME/UI_SHIPMENT", "service", "crm/(acme)ui_shipment.srvd.acds:2-4"],
+    ["sap:CRM/SRVD//ACME/UI_SHIPMENT#SHIPMENT", "exposure", "crm/(acme)ui_shipment.srvd.acds:3-3"],
+    ["sap:CRM/DATA//ACME/R_SHIPMENT", "cds-view", "crm/(acme)r_shipment.ddls.acds:2-7"],
+    ["sap:CRM/DATA/ZCRMSHIP", "sql-view", "crm/(acme)r_shipment.ddls.acds:1-1"],
+    ["sap:CRM/CLAS//ACME/BP_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT", "handler", "crm/(acme)bp_shipment.clas.locals_imp.abap:9-11"]
+  ],
+  "edges": {
+    "fiori:app/webapp": [
+      ["uses", "fiori:app/webapp#model:", "app/webapp/manifest.json:26"],
+      ["uses", "fiori:app/webapp#model:I18N", "app/webapp/manifest.json:32"]
+    ],
+    "fiori:app/webapp#model:": [
+      ["uses", "fiori:app/webapp#MAINSERVICE", "app/webapp/manifest.json:27"]
+    ],
+    "fiori:app/webapp#MAINSERVICE": [
+      ["consumes", "sap:ERP/SRVB//ACME/UI_SHIPMENT_O4", "app/webapp/manifest.json:8"],
+      ["consumes", "sap:ERP/SRVD//ACME/UI_SHIPMENT", "app/webapp/manifest.json:8"]
+    ],
+    "fiori:app/webapp#LEGACYSERVICE": [
+      ["consumes", "?sap:ERP/SRVB//ACME/ZSHIP_LEGACY_SRV", "app/webapp/manifest.json:15"]
+    ],
+    "sap:ERP/SRVB//ACME/UI_SHIPMENT_O4": [
+      ["binds", "sap:ERP/SRVD//ACME/UI_SHIPMENT", "erp/#acme#ui_shipment_o4.srvb.xml:29"]
+    ],
+    "sap:ERP/SRVD//ACME/UI_SHIPMENT": [
+      ["exposes", "sap:ERP/SRVD//ACME/UI_SHIPMENT#SHIPMENT", "erp/#acme#ui_shipment.srvd.srvdsrv:3"],
+      ["exposes", "sap:ERP/SRVD//ACME/UI_SHIPMENT#CARRIER", "erp/#acme#ui_shipment.srvd.srvdsrv:4"]
+    ],
+    "sap:ERP/SRVD//ACME/UI_SHIPMENT#SHIPMENT": [
+      ["reads", "sap:ERP/DATA//ACME/C_SHIPMENT", "erp/#acme#ui_shipment.srvd.srvdsrv:3"]
+    ],
+    "sap:ERP/SRVD//ACME/UI_SHIPMENT#CARRIER": [
+      ["reads", "?sap:ERP/DATA/ZI_CARRIER", "erp/#acme#ui_shipment.srvd.srvdsrv:4"]
+    ],
+    "sap:ERP/DATA//ACME/C_SHIPMENT": [
+      ["behavior", "sap:ERP/BDEF//ACME/C_SHIPMENT#SHIPMENT", "erp/#acme#c_shipment.bdef.asbdef:4"],
+      ["projects", "sap:ERP/DATA//ACME/R_SHIPMENT", "erp/#acme#c_shipment.ddls.asddls:7"]
+    ],
+    "sap:ERP/DATA//ACME/R_SHIPMENT": [
+      ["associates", "?sap:ERP/DATA/ZI_CARRIER", "erp/#acme#r_shipment.ddls.asddls:7"],
+      ["behavior", "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT", "erp/#acme#r_shipment.bdef.asbdef:4"],
+      ["reads", "?sap:ERP/DATA/ZCARRIER", "erp/#acme#r_shipment.ddls.asddls:6"],
+      ["reads", "sap:ERP/DATA/ZSHIPMENT", "erp/#acme#r_shipment.ddls.asddls:5"]
+    ],
+    "sap:ERP/BDEF//ACME/C_SHIPMENT#SHIPMENT": [],
+    "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT": [
+      ["defines", "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT", "erp/#acme#r_shipment.bdef.asbdef:16"],
+      ["defines", "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~RECALCFREIGHT", "erp/#acme#r_shipment.bdef.asbdef:17"],
+      ["defines", "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~SETSHIPMENTNUMBER", "erp/#acme#r_shipment.bdef.asbdef:19"],
+      ["defines", "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~VALIDATECARRIER", "erp/#acme#r_shipment.bdef.asbdef:20"],
+      ["uses", "sap:ERP/CLAS//ACME/BP_SHIPMENT", "erp/#acme#r_shipment.bdef.asbdef:5"],
+      ["writes", "sap:ERP/DATA/ZSHIPMENT", "erp/#acme#r_shipment.bdef.asbdef:6"]
+    ],
+    "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT": [
+      ["handled-by", "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT", "erp/#acme#r_shipment.bdef.asbdef:16"]
+    ],
+    "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~RECALCFREIGHT": [
+      ["handled-by", "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~RECALCFREIGHT", "erp/#acme#r_shipment.bdef.asbdef:17"]
+    ],
+    "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~SETSHIPMENTNUMBER": [
+      ["handled-by", "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~SETSHIPMENTNUMBER", "erp/#acme#r_shipment.bdef.asbdef:19"]
+    ],
+    "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~VALIDATECARRIER": [
+      ["handled-by", "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~VALIDATECARRIER", "erp/#acme#r_shipment.bdef.asbdef:20"]
+    ],
+    "sap:ERP/CLAS//ACME/BP_SHIPMENT": [
+      ["implements", "sap:ERP/BDEF//ACME/R_SHIPMENT", "erp/#acme#bp_shipment.clas.abap:2"]
+    ],
+    "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT": [
+      ["calls", "?sap:ERP/FUNC/Z_SHIPMENT_NOTIFY", "erp/#acme#bp_shipment.clas.locals_imp.abap:25"],
+      ["calls", "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~RECALCFREIGHT", "erp/#acme#bp_shipment.clas.locals_imp.abap:29"],
+      ["calls", "sap:ERP/CLAS/ZCL_SHIPMENT_UTIL#CALCULATE", "erp/#acme#bp_shipment.clas.locals_imp.abap:20"],
+      ["calls", "sap:ERP/CLAS//ACME/BP_SHIPMENT#LHC_SHIPMENT=>FREIGHTOF", "erp/#acme#bp_shipment.clas.locals_imp.abap:21"],
+      ["reads", "sap:ERP/DATA/ZSHIPMENT", "erp/#acme#bp_shipment.clas.locals_imp.abap:22"],
+      ["writes", "sap:ERP/DATA//ACME/R_SHIPMENT", "erp/#acme#bp_shipment.clas.locals_imp.abap:27"]
+    ],
+    "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~RECALCFREIGHT": [
+      ["writes", "sap:ERP/DATA/ZSHIPMENT", "erp/#acme#bp_shipment.clas.locals_imp.abap:34"]
+    ],
+    "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~SETSHIPMENTNUMBER": [
+      ["reads", "sap:ERP/DATA//ACME/R_SHIPMENT", "erp/#acme#bp_shipment.clas.locals_imp.abap:39"]
+    ],
+    "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~VALIDATECARRIER": [],
+    "sap:ERP/CLAS//ACME/BP_SHIPMENT#LHC_SHIPMENT=>FREIGHTOF": [
+      ["calls", "sap:ERP/CLAS/ZCL_SHIPMENT_UTIL#CALCULATE", "erp/#acme#bp_shipment.clas.locals_imp.abap:51"]
+    ],
+    "sap:CRM/SRVB//ACME/UI_SHIPMENT_O4": [
+      ["binds", "sap:CRM/SRVD//ACME/UI_SHIPMENT", "crm/(acme)ui_shipment_o4.srvb.json:15"]
+    ],
+    "sap:CRM/SRVD//ACME/UI_SHIPMENT": [
+      ["exposes", "sap:CRM/SRVD//ACME/UI_SHIPMENT#SHIPMENT", "crm/(acme)ui_shipment.srvd.acds:3"]
+    ],
+    "sap:CRM/SRVD//ACME/UI_SHIPMENT#SHIPMENT": [
+      ["reads", "sap:CRM/DATA//ACME/R_SHIPMENT", "crm/(acme)ui_shipment.srvd.acds:3"]
+    ],
+    "sap:CRM/DATA//ACME/R_SHIPMENT": [
+      ["reads", "sap:CRM/DATA/ZSHIPMENT", "crm/(acme)r_shipment.ddls.acds:3"]
+    ]
+  },
+  "impact": {
+    "sap:ERP/DATA/ZSHIPMENT": [
+      "sap:ERP/DATA//ACME/R_SHIPMENT",
+      "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT",
+      "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT",
+      "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~RECALCFREIGHT"
+    ],
+    "sap:ERP/DATA//ACME/R_SHIPMENT": [
+      "sap:ERP/DATA//ACME/C_SHIPMENT",
+      "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT",
+      "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~SETSHIPMENTNUMBER"
+    ],
+    "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT": [
+      "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT"
+    ],
+    "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~RECALCFREIGHT": [
+      "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT",
+      "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT"
+    ],
+    "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT": [
+      "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT"
+    ],
+    "sap:ERP/CLAS//ACME/BP_SHIPMENT": [
+      "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT"
+    ],
+    "sap:ERP/CLAS/ZCL_SHIPMENT_UTIL#CALCULATE": [
+      "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT",
+      "sap:ERP/CLAS//ACME/BP_SHIPMENT#LHC_SHIPMENT=>FREIGHTOF"
+    ],
+    "sap:ERP/CLAS//ACME/BP_SHIPMENT#LHC_SHIPMENT=>FREIGHTOF": [
+      "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT"
+    ],
+    "sap:ERP/SRVB//ACME/UI_SHIPMENT_O4": [
+      "fiori:app/webapp#MAINSERVICE"
+    ],
+    "sap:ERP/SRVD//ACME/UI_SHIPMENT": [
+      "sap:ERP/SRVB//ACME/UI_SHIPMENT_O4",
+      "fiori:app/webapp#MAINSERVICE"
+    ],
+    "sap:ERP/SRVD//ACME/UI_SHIPMENT#SHIPMENT": [
+      "sap:ERP/SRVD//ACME/UI_SHIPMENT"
+    ],
+    "sap:ERP/DATA//ACME/C_SHIPMENT": [
+      "sap:ERP/SRVD//ACME/UI_SHIPMENT#SHIPMENT"
+    ],
+    "sap:ERP/DATA/ZI_CARRIER": [
+      "sap:ERP/DATA//ACME/R_SHIPMENT",
+      "sap:ERP/SRVD//ACME/UI_SHIPMENT#CARRIER"
+    ],
+    "sap:CRM/DATA/ZSHIPMENT": [
+      "sap:CRM/DATA//ACME/R_SHIPMENT"
+    ]
+  },
+  "gaps": [
+    ["app/webapp/manifest.json:19", "not an SAP OData service path"],
+    ["erp/#acme#bp_shipment.clas.locals_imp.abap:46", "dynamic class name"]
+  ],
+  "clean": [
+    "erp/#acme#ui_shipment_o4.srvb.xml",
+    "erp/#acme#ui_shipment.srvd.srvdsrv",
+    "erp/#acme#c_shipment.ddls.asddls",
+    "erp/#acme#r_shipment.ddls.asddls",
+    "erp/#acme#r_shipment.bdef.asbdef",
+    "erp/#acme#c_shipment.bdef.asbdef",
+    "erp/#acme#bp_shipment.clas.abap",
+    "erp/zcl_shipment_util.clas.abap",
+    "erp/zshipment.tabl.xml",
+    "crm/(acme)ui_shipment_o4.srvb.json",
+    "crm/(acme)ui_shipment.srvd.acds",
+    "crm/(acme)r_shipment.ddls.acds",
+    "crm/(acme)zshipment.tabl.ddic",
+    "crm/(acme)bp_shipment.clas.locals_imp.abap"
+  ]
+}

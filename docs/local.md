@@ -51,7 +51,7 @@ Status trusts `service.json` only while `service.lock` is held. After a crash or
 
 The service indexes each registered checkout when it starts, when a checkout first appears (for example after `synapse init` in another terminal), when files change, and at least every five minutes. Passes run after 300 ms without events, or at most every 2 s during a long burst. Nothing in the project is executed.
 
-Each indexed file gets one row. TypeScript and TSX files also get facts, edges and gaps, as described in [React and TypeScript analysis](analyzers/react.md). `synapse status` shows each checkout's state:
+Each indexed file gets one row. TypeScript, TSX and exported SAP files also get facts, edges and gaps, as described in [React and TypeScript analysis](analyzers/react.md) and [SAP analysis](analyzers/sap.md). `synapse status` shows each checkout's state:
 
 ```text
 work    /home/dev/src/shop    <checkout id>
@@ -118,7 +118,7 @@ This replaces `credential`, deletes every browser token and works while the serv
 
 - Loopback only and single user: anyone who can read the state directory owns the registry.
 - One SQLite connection behind a mutex serializes registry calls.
-- Only TypeScript and TSX have analyzers. Other files get file rows only, so they have no symbols, edges or search results yet.
+- Only TypeScript, TSX and exported SAP files have analyzers. Other files get file rows only, so they have no symbols, edges or search results yet.
 - Search matches text of three or more characters.
 - Changes the OS does not report are picked up by the five-minute pass. A quick pass trusts size and mtime, so an edit that keeps both is seen only by a full pass.
 - The analysis cache is never pruned.

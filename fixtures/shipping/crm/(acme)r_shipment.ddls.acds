@@ -1,0 +1,7 @@
+@AbapCatalog.sqlViewName: 'ZCRMSHIP'
+define root view entity /acme/r_shipment
+  as select from zshipment
+{
+  key shipment_uuid as ShipmentUUID,
+      shipment_id as ShipmentID
+}

@@ -1,0 +1,7 @@
+@EndUserText.label : 'Shipment (CRM)'
+@AbapCatalog.tableCategory : #TRANSPARENT
+define table zshipment {
+  key client        : abap.clnt not null;
+  key shipment_uuid : sysuuid_x16 not null;
+  shipment_id       : abap.char(10);
+}

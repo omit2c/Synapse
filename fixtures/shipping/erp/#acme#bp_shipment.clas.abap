@@ -1,0 +1,6 @@
+CLASS /acme/bp_shipment DEFINITION PUBLIC ABSTRACT FINAL
+  FOR BEHAVIOR OF /acme/r_shipment.
+ENDCLASS.
+
+CLASS /acme/bp_shipment IMPLEMENTATION.
+ENDCLASS.
