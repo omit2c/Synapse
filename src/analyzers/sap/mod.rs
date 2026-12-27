@@ -232,7 +232,7 @@ impl Analyzer for Sap {
         matches!(file_name(path), CONFIG_FILE | ABAPGIT_FILE)
     }
 
-    fn configure(&self, files: &[(String, Vec<u8>)]) -> Option<Box<dyn Analyzer>> {
+    fn configure(&self, files: &[(String, Vec<u8>)], _paths: &[&str]) -> Option<Box<dyn Analyzer>> {
         if files.is_empty() {
             return None;
         }
@@ -333,7 +333,7 @@ mod tests {
             .iter()
             .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec()))
             .collect();
-        Sap::default().configure(&files).unwrap()
+        Sap::default().configure(&files, &[]).unwrap()
     }
 
     #[test]

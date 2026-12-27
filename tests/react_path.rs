@@ -119,6 +119,38 @@ fn changing_the_tsconfig_alias_moves_the_edge() {
 }
 
 #[test]
+fn a_package_of_the_checkout_is_followed_once_its_source_file_exists() {
+    let fixture = Fixture::open("shop", "package");
+    fixture.write(
+        "packages/price/package.json",
+        r#"{ "name": "@shop/price", "version": "1.0.0", "exports": "./src/index.ts" }"#,
+    );
+    fixture.write(
+        "web/src/total.ts",
+        "import { total } from \"@shop/price\";\nexport const sum = () => total();\n",
+    );
+    fixture.index();
+    let source = "ts:web/src/total#sum";
+    assert!(fixture.edges(source).is_empty());
+    assert_eq!(fixture.gaps("web/src/total.ts").len(), 1);
+
+    // The importing file is unchanged, but what it imports is clear now, also through a barrel.
+    fixture.write(
+        "packages/price/src/index.ts",
+        "export * from \"./total\";\n",
+    );
+    fixture.write(
+        "packages/price/src/total.ts",
+        "export function total() {\n  return 1;\n}\n",
+    );
+    fixture.index();
+    assert!(fixture.gaps("web/src/total.ts").is_empty());
+    assert!(fixture
+        .impact("ts:packages/price/src/total#total")
+        .contains(source));
+}
+
+#[test]
 fn comment_only_tsconfig_change_reanalyzes_nothing() {
     let fixture = Fixture::open("shop", "comment");
     let state = fixture.root.parent().unwrap().join("state/synapse.db");
