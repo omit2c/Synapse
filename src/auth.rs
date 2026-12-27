@@ -49,6 +49,13 @@ pub fn reset_credential(registry: &Registry) -> io::Result<()> {
     registry.revoke_browser_tokens().map_err(io::Error::other)
 }
 
+/// The credential on disk, for the local CLI and MCP adapter that talk to the service.
+pub fn read_credential(state_dir: &Path) -> io::Result<String> {
+    Ok(fs::read_to_string(credential_path(state_dir))?
+        .trim()
+        .to_string())
+}
+
 /// Compares the presented bearer with the credential read from disk now.
 pub fn bearer_matches(state_dir: &Path, presented: &str) -> bool {
     match fs::read_to_string(credential_path(state_dir)) {

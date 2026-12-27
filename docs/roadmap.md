@@ -7,8 +7,8 @@ The first milestone is a working path from a question to a source line and back 
 - [x] Look up supplied symbol locations within one checkout and snapshot.
 - [x] Register local projects and isolate working trees in an authenticated loopback service.
 - [x] Index changed files into SQLite and preserve human corrections when the index changes.
-- [ ] Trace a React checkout across imports. Trace an offline Fiori request through OData, CDS and RAP to ABAP.
-- [ ] Expose the same scoped context through a CLI and Model Context Protocol (MCP). Count the serialized response against a requested token budget.
+- [x] Trace a React checkout across imports. Trace an offline Fiori request through OData, CDS and RAP to ABAP.
+- [x] Expose the same scoped context through a CLI and Model Context Protocol (MCP). Count the serialized response against a requested token budget.
 - [ ] Explore the graph and its supporting source ranges through a neural map or keyboard-accessible outline.
 - [ ] Hand off a task between Codex and Claude Code, change a file and flag the stale evidence on resume.
 
