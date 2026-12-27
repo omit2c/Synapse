@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use synapse::graph::IndexStatus;
 use synapse::registry::Registry;
-use synapse::{auth, service};
+use synapse::{auth, cli, mcp, service};
 
 #[derive(Parser)]
 #[command(
@@ -50,6 +50,66 @@ enum Command {
     Login,
     /// Replace the local credential and end all browser sessions.
     ResetCredential,
+    /// Find facts whose name or path matches the text.
+    Find {
+        text: String,
+        #[command(flatten)]
+        shared: Shared,
+    },
+    /// Follow the edges forward from a fact.
+    Explore {
+        text: String,
+        /// How many edges deep to follow, 1 to 12.
+        #[arg(long)]
+        depth: Option<u8>,
+        #[command(flatten)]
+        shared: Shared,
+    },
+    /// Follow the edges backward to a fact.
+    Impact {
+        text: String,
+        /// How many edges deep to follow, 1 to 12.
+        #[arg(long)]
+        depth: Option<u8>,
+        #[command(flatten)]
+        shared: Shared,
+    },
+    /// Find the facts a task in words touches, with their neighbours.
+    Context {
+        text: String,
+        #[command(flatten)]
+        shared: Shared,
+    },
+    /// Print the source behind a handle from an earlier answer.
+    Expand {
+        handle: String,
+        #[arg(long)]
+        budget: Option<u64>,
+        /// Print the answer body as the service sent it.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the MCP stdio adapter. It forwards to the running service.
+    Mcp,
+}
+
+#[derive(Args)]
+struct Shared {
+    /// Absolute path inside the checkout. Defaults to the current directory.
+    #[arg(long)]
+    path: Option<PathBuf>,
+    /// Workspace to use when the path is registered in several.
+    #[arg(long)]
+    workspace: Option<String>,
+    /// Token budget, 1 to 20000.
+    #[arg(long)]
+    budget: Option<u64>,
+    /// The snapshot the answer must come from. A prefix of at least 16 characters.
+    #[arg(long)]
+    snapshot: Option<String>,
+    /// Print the answer body as the service sent it.
+    #[arg(long)]
+    json: bool,
 }
 
 fn main() {
@@ -104,7 +164,92 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("credential reset; browser sessions revoked");
             Ok(())
         }
+        Command::Find { text, shared } => {
+            let params = shared_params(&shared, vec![("q", text)])?;
+            ask(&state_dir, "/api/find", &params, shared.json)
+        }
+        Command::Explore {
+            text,
+            depth,
+            shared,
+        } => {
+            let params = shared_params(&shared, with_depth(vec![("q", text)], depth))?;
+            ask(&state_dir, "/api/explore", &params, shared.json)
+        }
+        Command::Impact {
+            text,
+            depth,
+            shared,
+        } => {
+            let params = shared_params(&shared, with_depth(vec![("q", text)], depth))?;
+            ask(&state_dir, "/api/impact", &params, shared.json)
+        }
+        Command::Context { text, shared } => {
+            let params = shared_params(&shared, vec![("q", text)])?;
+            ask(&state_dir, "/api/context", &params, shared.json)
+        }
+        Command::Expand {
+            handle,
+            budget,
+            json,
+        } => {
+            let mut params = vec![("handle", handle)];
+            if let Some(budget) = budget {
+                params.push(("budget", budget.to_string()));
+            }
+            ask(&state_dir, "/api/expand", &params, json)
+        }
+        Command::Mcp => mcp::run(&state_dir),
     }
+}
+
+fn with_depth(
+    mut params: Vec<(&'static str, String)>,
+    depth: Option<u8>,
+) -> Vec<(&'static str, String)> {
+    if let Some(depth) = depth {
+        params.push(("depth", depth.to_string()));
+    }
+    params
+}
+
+/// The query parameters the flags name, after the subject. The path is absolute, so the service
+/// does not depend on the directory it is asked from.
+fn shared_params(
+    shared: &Shared,
+    mut params: Vec<(&'static str, String)>,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let path = match &shared.path {
+        Some(path) => std::env::current_dir()
+            .map_err(|error| error.to_string())?
+            .join(path),
+        None => std::env::current_dir().map_err(|error| error.to_string())?,
+    };
+    params.push(("path", path.to_string_lossy().into_owned()));
+    if let Some(workspace) = &shared.workspace {
+        params.push(("workspace", workspace.clone()));
+    }
+    if let Some(budget) = shared.budget {
+        params.push(("budget", budget.to_string()));
+    }
+    if let Some(snapshot) = &shared.snapshot {
+        params.push(("snapshot", snapshot.clone()));
+    }
+    Ok(params)
+}
+
+/// Asks the service and prints the answer, or fails with the reason it gave.
+fn ask(state_dir: &Path, route: &str, params: &[(&str, String)], json: bool) -> Result<(), String> {
+    let (status, body) = cli::get(state_dir, route, params)?;
+    if status != 200 {
+        return Err(cli::answer_error(status, &body));
+    }
+    if json {
+        println!("{body}");
+    } else {
+        print!("{}", cli::render(&body));
+    }
+    Ok(())
 }
 
 fn open(state_dir: &Path) -> Result<Registry, String> {

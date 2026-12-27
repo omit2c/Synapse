@@ -1,0 +1,202 @@
+//! The query commands and the MCP adapter are clients of the running service. They send one GET
+//! over HTTP/1.0 with the local credential and print the body the service answered.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::{auth, service};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Sends a GET for `route` with `params` to the running service. Returns the status and body.
+pub fn get(
+    state_dir: &Path,
+    route: &str,
+    params: &[(&str, String)],
+) -> Result<(u16, String), String> {
+    let port = service::running_port(state_dir).ok_or("the service is not running")?;
+    let token = auth::read_credential(state_dir).map_err(|error| error.to_string())?;
+    let query: Vec<String> = params
+        .iter()
+        .map(|(name, value)| format!("{name}={}", encode(value)))
+        .collect();
+    let target = if query.is_empty() {
+        route.to_string()
+    } else {
+        format!("{route}?{}", query.join("&"))
+    };
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|error| format!("cannot reach the service on port {port}: {error}"))?;
+    stream
+        .set_read_timeout(Some(TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
+        .map_err(|error| error.to_string())?;
+    let request = format!(
+        "GET {target} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| error.to_string())?;
+    // ponytail: the reply is read to the end, which is correct because HTTP/1.0 closes after the answer. Upgrade path: honour Content-Length if the service ever keeps connections alive.
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|error| error.to_string())?;
+    split_response(&raw)
+}
+
+fn split_response(raw: &[u8]) -> Result<(u16, String), String> {
+    let end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or("the service sent no complete answer")?;
+    let head = String::from_utf8_lossy(&raw[..end]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or("the service sent a malformed answer")?;
+    let body = String::from_utf8_lossy(&raw[end + 4..]).into_owned();
+    Ok((status, body))
+}
+
+/// Percent-encodes everything but the unreserved characters.
+pub fn encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out += &format!("%{byte:02X}"),
+        }
+    }
+    out
+}
+
+/// The reason an error answer gives, with the fields that help a caller act on it.
+pub fn answer_error(status: u16, body: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return format!("status {status}: {}", body.trim());
+    };
+    let mut message = value
+        .get("error")
+        .and_then(|error| error.as_str())
+        .unwrap_or("the service refused the request")
+        .to_string();
+    if let Some(snapshot) = value.get("snapshot").and_then(|field| field.as_str()) {
+        message += &format!(" (current snapshot {snapshot})");
+    }
+    if let Some(needed) = value.get("needed").and_then(|field| field.as_u64()) {
+        message += &format!(" (needs {needed} tokens)");
+    }
+    message
+}
+
+/// The text form of an answer: one line per item, indented by depth in the chain of `from`.
+pub fn render(body: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return format!("{body}\n");
+    };
+    let mut out = String::new();
+    if let Some(source) = value.get("source").and_then(Value::as_str) {
+        if let Some(at) = value.get("at").and_then(Value::as_str) {
+            out += &format!("{at}\n");
+        }
+        out += &format!("{source}\n");
+        if let Some(next) = value.get("next").and_then(Value::as_str) {
+            out += &format!("next {next}\n");
+        }
+        return out;
+    }
+    let mut depths: Vec<usize> = Vec::new();
+    for item in array(&value, "items") {
+        let depth = item
+            .get("from")
+            .and_then(Value::as_u64)
+            .and_then(|from| depths.get(from as usize))
+            .map_or(0, |parent| parent + 1);
+        depths.push(depth);
+        let text = |name: &str| item.get(name).and_then(Value::as_str).unwrap_or("");
+        let via = item
+            .get("via")
+            .and_then(Value::as_str)
+            .map(|via| format!(" via {via}"))
+            .unwrap_or_default();
+        let mut flags = String::new();
+        if item.get("ambiguous").is_some() {
+            flags += " ambiguous";
+        }
+        if item.get("stale").is_some() {
+            flags += " stale";
+        }
+        out += &format!(
+            "{}{} {}{}  {}  {}{}\n",
+            "  ".repeat(depth),
+            text("kind"),
+            text("key"),
+            via,
+            text("at"),
+            text("handle"),
+            flags
+        );
+    }
+    for row in array(&value, "unresolved") {
+        out += &format!(
+            "unresolved {} {} at {}\n",
+            text_of(row, "via"),
+            text_of(row, "to"),
+            text_of(row, "seen")
+        );
+    }
+    for row in array(&value, "gaps") {
+        out += &format!(
+            "gap at {}: {}\n",
+            text_of(row, "at"),
+            text_of(row, "reason")
+        );
+    }
+    for row in array(&value, "notes") {
+        out += &format!(
+            "note ({}): {}\n",
+            text_of(row, "origin"),
+            text_of(row, "body")
+        );
+    }
+    if let Some(omitted) = value.get("omitted") {
+        let count = |name: &str| omitted.get(name).and_then(Value::as_u64).unwrap_or(0);
+        out += &format!(
+            "omitted: {} items, {} unresolved, {} gaps, {} notes{}\n",
+            count("items"),
+            count("unresolved"),
+            count("gaps"),
+            count("notes"),
+            if value.get("limited").is_some() {
+                " (limited)"
+            } else {
+                ""
+            }
+        );
+    }
+    out
+}
+
+fn array<'a>(value: &'a Value, name: &str) -> &'a [Value] {
+    value
+        .get(name)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+fn text_of(row: &Value, name: &str) -> String {
+    match row.get(name) {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}

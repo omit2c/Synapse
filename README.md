@@ -22,7 +22,7 @@ cargo run -- serve
 
 The [Rust library](src/lib.rs) looks up an exact symbol in a set of source locations supplied by the caller. It isolates working trees, rejects stale snapshot requests and returns unique locations ordered by path and line. The caller is responsible for authorization.
 
-This is an early development snapshot. Code queries, analysis of other languages, MCP integration and the web interface are on the [roadmap](docs/roadmap.md).
+Code queries are available from the command line, over HTTP and through an MCP adapter; see [queries](docs/query.md). Analysis of other languages and the web interface are on the [roadmap](docs/roadmap.md).
 
 ## Try the lookup
 

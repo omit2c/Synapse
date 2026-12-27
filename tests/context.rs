@@ -1,0 +1,902 @@
+//! Answers from the library, on the `shop` and `shipping` fixtures and on small files written by
+//! the tests. Every expected value is worked out by hand from the sources, never from the program.
+
+// Not every helper in the shared fixture module is used by every test file.
+#[allow(dead_code)]
+mod support;
+
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde_json::Value;
+use support::Fixture;
+use synapse::analyzers;
+use synapse::budget::estimate;
+use synapse::index::{reconcile, Mode};
+use synapse::query::{self, Handles};
+use synapse::registry::Registry;
+
+const PRINCIPAL: &str = "principal-a";
+
+fn handles() -> Mutex<Handles> {
+    Mutex::new(Handles::new(Duration::from_secs(3600), 10_000))
+}
+
+fn enc(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+struct Got {
+    status: u16,
+    body: String,
+    json: Value,
+}
+
+/// Asks the library the same question the HTTP route asks. `path` is the fixture root unless
+/// the route is `expand`.
+fn ask_as(
+    registry: &Registry,
+    root: &Path,
+    handles: &Mutex<Handles>,
+    principal: &str,
+    route: &str,
+    params: &[(&str, &str)],
+) -> Got {
+    let root = root.to_str().unwrap().to_string();
+    let mut uri = format!("/api/{route}?");
+    for (name, value) in params {
+        uri += &format!("{name}={}&", enc(value));
+    }
+    if route != "expand" {
+        uri += &format!("path={}", enc(&root));
+    }
+    let uri = uri.parse().unwrap();
+    let reply = query::answer(registry, handles, principal, &uri);
+    let json = serde_json::from_str(&reply.body).unwrap_or(Value::Null);
+    if reply.status == 200 {
+        estimate_is_in_range(&reply.body);
+    }
+    Got {
+        status: reply.status,
+        body: reply.body,
+        json,
+    }
+}
+
+fn ask(fixture: &Fixture, handles: &Mutex<Handles>, route: &str, params: &[(&str, &str)]) -> Got {
+    ask_as(
+        &fixture.registry,
+        &fixture.root,
+        handles,
+        PRINCIPAL,
+        route,
+        params,
+    )
+}
+
+fn ok(fixture: &Fixture, handles: &Mutex<Handles>, route: &str, params: &[(&str, &str)]) -> Value {
+    let got = ask(fixture, handles, route, params);
+    assert_eq!(got.status, 200, "{route} {params:?}: {}", got.body);
+    got.json
+}
+
+fn keys(answer: &Value) -> Vec<String> {
+    answer["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["key"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn o200k(text: &str) -> u64 {
+    tiktoken_rs::o200k_base()
+        .unwrap()
+        .encode_ordinary(text)
+        .len() as u64
+}
+
+/// Every body the suite produces must estimate at least as high as o200k_base and at most twice.
+fn estimate_is_in_range(body: &str) {
+    if body.len() < 2 || !body.starts_with('{') {
+        return;
+    }
+    let (ours, theirs) = (estimate(body), o200k(body));
+    assert!(
+        ours >= theirs,
+        "estimate {ours} below o200k {theirs}: {body}"
+    );
+    assert!(
+        ours <= 2 * theirs,
+        "estimate {ours} above twice o200k {theirs}: {body}"
+    );
+}
+
+fn write(root: &Path, path: &str, text: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+#[test]
+fn find_ranks_exact_names_then_prefixes_then_files_last() {
+    let fixture = Fixture::open("shop", "find-rank");
+    let handles = handles();
+    let answer = ok(
+        &fixture,
+        &handles,
+        "find",
+        &[("q", "submitOrder"), ("budget", "4000")],
+    );
+    assert_eq!(
+        keys(&answer),
+        [
+            "ts:legacy/submitOrder",
+            "ts:legacy/submitOrder#submitOrder",
+            "ts:orders/submitOrder",
+            "ts:orders/submitOrder#submitOrder",
+            "ts:web/src/checkout/CheckoutForm.test#test:submitOrder posts the order",
+            "legacy/submitOrder.ts",
+            "orders/submitOrder.ts",
+        ]
+    );
+    let items = answer["items"].as_array().unwrap();
+    assert_eq!(items[3]["at"], "orders/submitOrder.ts:4-6");
+    assert_eq!(items[4]["kind"], "test");
+    assert_eq!(items[5]["kind"], "file");
+    assert!(answer.get("limited").is_none());
+}
+
+#[test]
+fn two_letters_match_by_prefix_only() {
+    let fixture = Fixture::open("shop", "find-short");
+    let handles = handles();
+    let answer = ok(&fixture, &handles, "find", &[("q", "Or")]);
+    assert_eq!(
+        keys(&answer),
+        [
+            "ts:api/client#Order",
+            "ts:web/src/checkout/OrderTotal",
+            "ts:web/src/checkout/OrderTotal#OrderTotal",
+            "web/src/checkout/OrderTotal.tsx",
+        ]
+    );
+}
+
+#[test]
+fn explore_from_the_form_follows_calls_with_a_from_chain() {
+    let fixture = Fixture::open("shop", "explore-form");
+    let handles = handles();
+    let answer = ok(
+        &fixture,
+        &handles,
+        "explore",
+        &[("q", "ts:web/src/checkout/CheckoutForm#CheckoutForm")],
+    );
+    assert_eq!(
+        keys(&answer),
+        [
+            "ts:web/src/checkout/CheckoutForm#CheckoutForm",
+            "ts:orders/submitOrder#submitOrder",
+            "ts:api/client#Order",
+            "ts:api/client#client.submit",
+            "ts:api/client#client",
+            "ts:api/client#post",
+        ]
+    );
+    let items = answer["items"].as_array().unwrap();
+    assert_eq!(items[1]["via"], "calls");
+    assert_eq!(items[1]["from"], 0);
+    assert_eq!(items[1]["seen"], "web/src/checkout/CheckoutForm.tsx:9");
+    assert_eq!(items[3]["via"], "calls");
+    assert_eq!(items[3]["from"], 1);
+    assert_eq!(items[3]["seen"], "orders/submitOrder.ts:5");
+    assert_eq!(items[5]["from"], 3);
+    assert_eq!(items[5]["at"], "api/client.ts:6-8");
+}
+
+#[test]
+fn explore_from_the_app_reaches_the_erp_table_and_handler_and_never_crm() {
+    let fixture = Fixture::open("shipping", "explore-app");
+    let handles = handles();
+    let answer = ok(
+        &fixture,
+        &handles,
+        "explore",
+        &[("q", "fiori:app/webapp"), ("budget", "20000")],
+    );
+    assert_eq!(
+        keys(&answer),
+        [
+            "fiori:app/webapp",
+            "fiori:app/webapp#model:",
+            "fiori:app/webapp#model:I18N",
+            "fiori:app/webapp#MAINSERVICE",
+            "sap:ERP/SRVB//ACME/UI_SHIPMENT_O4",
+            "sap:ERP/SRVD//ACME/UI_SHIPMENT",
+            "sap:ERP/SRVD//ACME/UI_SHIPMENT#SHIPMENT",
+            "sap:ERP/SRVD//ACME/UI_SHIPMENT#CARRIER",
+            "sap:ERP/DATA//ACME/C_SHIPMENT",
+            "sap:ERP/BDEF//ACME/C_SHIPMENT#SHIPMENT",
+            "sap:ERP/DATA//ACME/R_SHIPMENT",
+            "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT",
+            "sap:ERP/DATA/ZSHIPMENT",
+            "sap:ERP/CLAS//ACME/BP_SHIPMENT",
+            "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT",
+            "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~RECALCFREIGHT",
+            "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~SETSHIPMENTNUMBER",
+            "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~VALIDATECARRIER",
+            "sap:ERP/BDEF//ACME/R_SHIPMENT",
+            "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT",
+            "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~RECALCFREIGHT",
+            "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~SETSHIPMENTNUMBER",
+            "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~VALIDATECARRIER",
+            "sap:ERP/CLAS/ZCL_SHIPMENT_UTIL#CALCULATE",
+            "sap:ERP/CLAS//ACME/BP_SHIPMENT#LHC_SHIPMENT=>FREIGHTOF",
+        ]
+    );
+    assert!(keys(&answer).iter().all(|key| !key.contains("CRM")));
+}
+
+#[test]
+fn explore_reports_unresolved_links_and_gaps_with_the_items_that_bring_them() {
+    let fixture = Fixture::open("shipping", "explore-evidence");
+    let handles = handles();
+    let answer = ok(
+        &fixture,
+        &handles,
+        "explore",
+        &[("q", "fiori:app/webapp"), ("budget", "20000")],
+    );
+    let unresolved = answer["unresolved"].as_array().unwrap();
+    let mut found: Vec<(u64, String, String)> = unresolved
+        .iter()
+        .map(|row| {
+            (
+                row["from"].as_u64().unwrap(),
+                row["via"].as_str().unwrap().to_string(),
+                row["to"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            (7, "reads".into(), "sap:ERP/DATA/ZI_CARRIER".into()),
+            (10, "associates".into(), "sap:ERP/DATA/ZI_CARRIER".into()),
+            (10, "reads".into(), "sap:ERP/DATA/ZCARRIER".into()),
+            (19, "calls".into(), "sap:ERP/FUNC/Z_SHIPMENT_NOTIFY".into()),
+        ]
+    );
+    let gaps = answer["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 2);
+    assert_eq!(gaps[0]["from"], 0);
+    assert_eq!(gaps[0]["at"], "app/webapp/manifest.json:19");
+    assert_eq!(gaps[0]["reason"], "not an SAP OData service path");
+    assert_eq!(gaps[1]["from"], 22);
+    assert_eq!(
+        gaps[1]["at"],
+        "erp/#acme#bp_shipment.clas.locals_imp.abap:46"
+    );
+    assert_eq!(gaps[1]["reason"], "dynamic class name");
+}
+
+#[test]
+fn impact_of_the_table_reaches_the_app_through_actions_and_services() {
+    let fixture = Fixture::open("shipping", "impact-table");
+    let handles = handles();
+    let answer = ok(
+        &fixture,
+        &handles,
+        "impact",
+        &[("q", "sap:ERP/DATA/ZSHIPMENT"), ("budget", "20000")],
+    );
+    assert_eq!(
+        keys(&answer),
+        [
+            "sap:ERP/DATA/ZSHIPMENT",
+            "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT",
+            "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~RECALCFREIGHT",
+            "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT",
+            "sap:ERP/DATA//ACME/R_SHIPMENT",
+            "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT",
+            "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~RECALCFREIGHT",
+            "sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~SETSHIPMENTNUMBER",
+            "sap:ERP/DATA//ACME/C_SHIPMENT",
+            "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~SETSHIPMENTNUMBER",
+            "sap:ERP/SRVD//ACME/UI_SHIPMENT#SHIPMENT",
+            "sap:ERP/SRVD//ACME/UI_SHIPMENT",
+            "fiori:app/webapp#MAINSERVICE",
+            "sap:ERP/SRVB//ACME/UI_SHIPMENT_O4",
+            "fiori:app/webapp#model:",
+            "fiori:app/webapp",
+        ]
+    );
+    assert!(keys(&answer).iter().all(|key| !key.contains("CRM")));
+}
+
+#[test]
+fn impact_of_a_class_goes_through_its_members() {
+    let fixture = Fixture::open("shipping", "impact-class");
+    let handles = handles();
+    let answer = ok(
+        &fixture,
+        &handles,
+        "impact",
+        &[("q", "sap:ERP/CLAS//ACME/BP_SHIPMENT"), ("budget", "20000")],
+    );
+    let items = answer["items"].as_array().unwrap();
+    let position = |key: &str| {
+        items
+            .iter()
+            .position(|item| item["key"] == key)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{key} is not listed in {:?}",
+                    items
+                        .iter()
+                        .map(|item| item["key"].clone())
+                        .collect::<Vec<_>>()
+                )
+            })
+    };
+    let freight = position("sap:ERP/CLAS//ACME/BP_SHIPMENT#LHC_SHIPMENT=>FREIGHTOF");
+    let accept = position("sap:ERP/CLAS//ACME/BP_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT");
+    assert!(
+        items[freight].get("from").is_none(),
+        "a member starts a chain"
+    );
+    assert_eq!(items[accept]["from"], freight);
+    assert_eq!(items[accept]["via"], "calls");
+    position("fiori:app/webapp");
+}
+
+#[test]
+fn a_member_is_listed_only_when_the_walk_reaches_through_it() {
+    let fixture = Fixture::open("shop", "impact-members");
+    let handles = handles();
+    let answer = ok(
+        &fixture,
+        &handles,
+        "impact",
+        &[("q", "ts:api/client#client"), ("budget", "20000")],
+    );
+    assert_eq!(
+        keys(&answer),
+        [
+            "ts:api/client#client",
+            "ts:orders#client",
+            "ts:orders/submitOrder#submitOrder",
+            "ts:web/src/checkout/OrderTotal#OrderTotal",
+            "ts:web/src/checkout/CheckoutForm.test#test:submitOrder posts the order",
+            "ts:web/src/checkout/CheckoutForm#CheckoutForm",
+            "ts:web/src/checkout/Gaps#handlers.pay",
+        ]
+    );
+}
+
+#[test]
+fn a_cycle_ends_the_walk() {
+    let fixture = Fixture::open("shop", "cycle");
+    write(
+        &fixture.root,
+        "cycle/loop.ts",
+        "export function ping() {\n  pong();\n}\nexport function pong() {\n  ping();\n}\n",
+    );
+    fixture.index();
+    let handles = handles();
+    let answer = ok(
+        &fixture,
+        &handles,
+        "explore",
+        &[("q", "ts:cycle/loop#ping")],
+    );
+    assert_eq!(keys(&answer), ["ts:cycle/loop#ping", "ts:cycle/loop#pong"]);
+    assert!(answer.get("limited").is_none());
+}
+
+#[test]
+fn the_depth_cap_stops_the_walk_and_sets_limited() {
+    let fixture = Fixture::open("shop", "depth-cap");
+    let mut text = String::new();
+    for index in 0..14 {
+        text += &format!("export function f{index}() {{\n  f{}();\n}}\n", index + 1);
+    }
+    text += "export function f14() {\n}\n";
+    write(&fixture.root, "chain/chain.ts", &text);
+    fixture.index();
+    let handles = handles();
+    let deep = ok(&fixture, &handles, "explore", &[("q", "ts:chain/chain#f0")]);
+    assert_eq!(keys(&deep).len(), 13);
+    assert_eq!(keys(&deep)[12], "ts:chain/chain#f12");
+    assert_eq!(deep["limited"], true);
+    let shallow = ok(
+        &fixture,
+        &handles,
+        "explore",
+        &[("q", "ts:chain/chain#f0"), ("depth", "3")],
+    );
+    assert_eq!(keys(&shallow).len(), 4);
+    assert_eq!(shallow["limited"], true);
+}
+
+#[test]
+fn the_fan_out_and_node_caps_set_limited() {
+    let fixture = Fixture::open("shop", "caps");
+    let mut fan = String::from("export function fan() {\n");
+    let mut leaves = String::new();
+    for index in 0..60 {
+        fan += &format!("  g{index}();\n");
+        leaves += &format!("export function g{index}() {{\n}}\n");
+    }
+    fan += "}\n";
+    write(&fixture.root, "caps/fan.ts", &(fan + &leaves));
+    // A tree of 10 middles with 50 leaves each: the 500 node cap stops it.
+    let mut tree = String::from("export function root() {\n");
+    let mut body = String::new();
+    for middle in 0..10 {
+        tree += &format!("  m{middle}();\n");
+        body += &format!("export function m{middle}() {{\n");
+        for leaf in 0..50 {
+            body += &format!("  t{middle}_{leaf}();\n");
+        }
+        body += "}\n";
+        for leaf in 0..50 {
+            body += &format!("export function t{middle}_{leaf}() {{\n}}\n");
+        }
+    }
+    tree += "}\n";
+    write(&fixture.root, "caps/tree.ts", &(tree + &body));
+    fixture.index();
+    let handles = handles();
+
+    let fanned = ok(
+        &fixture,
+        &handles,
+        "explore",
+        &[("q", "ts:caps/fan#fan"), ("budget", "20000")],
+    );
+    assert_eq!(keys(&fanned).len(), 51);
+    assert_eq!(fanned["limited"], true);
+
+    let capped = ok(
+        &fixture,
+        &handles,
+        "explore",
+        &[("q", "ts:caps/tree#root"), ("budget", "20000")],
+    );
+    let items = capped["items"].as_array().unwrap().len() as u64;
+    let omitted = capped["omitted"]["items"].as_u64().unwrap();
+    assert_eq!(items + omitted, 500);
+    assert_eq!(capped["limited"], true);
+}
+
+#[test]
+fn an_edge_with_several_targets_gives_one_ambiguous_item_each() {
+    let fixture = Fixture::open("shop", "ambiguous-edge");
+    write(&fixture.root, "amb/a.ts", "export function pick() {\n}\n");
+    write(&fixture.root, "amb/b.ts", "export function pick() {\n}\n");
+    write(
+        &fixture.root,
+        "amb/index.ts",
+        "export * from \"./a\";\nexport * from \"./b\";\n",
+    );
+    write(
+        &fixture.root,
+        "amb/use.ts",
+        "import { pick } from \"./index\";\nexport function run() {\n  pick();\n}\n",
+    );
+    fixture.index();
+    let handles = handles();
+    let answer = ok(&fixture, &handles, "explore", &[("q", "ts:amb/use#run")]);
+    let items = answer["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[1]["key"], "ts:amb/a#pick");
+    assert_eq!(items[2]["key"], "ts:amb/b#pick");
+    for item in &items[1..] {
+        assert_eq!(item["ambiguous"], true);
+        assert_eq!(item["via"], "calls");
+        assert_eq!(item["from"], 0);
+    }
+}
+
+#[test]
+fn a_name_that_names_several_facts_walks_nothing() {
+    let fixture = Fixture::open("shop", "ambiguous-name");
+    let handles = handles();
+    let answer = ok(&fixture, &handles, "explore", &[("q", "submitOrder")]);
+    let items = answer["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    for item in items {
+        assert_eq!(item["ambiguous"], true);
+        assert!(item.get("from").is_none());
+    }
+}
+
+#[test]
+fn a_name_that_names_one_fact_is_the_subject() {
+    let fixture = Fixture::open("shop", "name-subject");
+    let handles = handles();
+    let answer = ok(&fixture, &handles, "explore", &[("q", "loadReceipt")]);
+    let items = answer["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["key"], "ts:web/src/checkout/Receipt#loadReceipt");
+    assert!(items[0].get("ambiguous").is_none());
+}
+
+#[test]
+fn notes_follow_their_item_and_turn_stale_after_an_edit() {
+    let fixture = Fixture::open("shop", "notes");
+    let handles = handles();
+    fixture
+        .registry
+        .annotate(
+            &fixture.checkout.id,
+            "ts:api/client#post",
+            "retries are not handled here",
+            "review",
+            &["api/client.ts"],
+        )
+        .unwrap();
+    let params = [("q", "ts:web/src/checkout/CheckoutForm#CheckoutForm")];
+    let before = ok(&fixture, &handles, "explore", &params);
+    assert_eq!(keys(&before)[5], "ts:api/client#post");
+    let notes = before["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["from"], 5);
+    assert_eq!(notes[0]["body"], "retries are not handled here");
+    assert_eq!(notes[0]["origin"], "review");
+    assert!(notes[0].get("stale").is_none());
+
+    fixture.edit(
+        "api/client.ts",
+        "export interface Order {",
+        "// reviewed\nexport interface Order {",
+    );
+    let after = ok(&fixture, &handles, "explore", &params);
+    assert_eq!(after["notes"][0]["stale"], true);
+}
+
+#[test]
+fn budgets_fit_by_estimate_and_by_o200k_and_keep_every_parent() {
+    let fixture = Fixture::open("shipping", "budgets");
+    let handles = handles();
+    let mut listed_plus_omitted = None;
+    for budget in ["150", "500", "1500", "4000", "777"] {
+        let got = ask(
+            &fixture,
+            &handles,
+            "explore",
+            &[("q", "fiori:app/webapp"), ("budget", budget)],
+        );
+        assert_eq!(got.status, 200, "budget {budget}: {}", got.body);
+        let tokens = got.json["cost"]["tokens"].as_u64().unwrap();
+        assert_eq!(
+            estimate(&got.body),
+            tokens,
+            "cost is the estimate of the body"
+        );
+        assert!(tokens <= budget.parse::<u64>().unwrap());
+        assert!(o200k(&got.body) <= budget.parse::<u64>().unwrap());
+        let items = got.json["items"].as_array().unwrap();
+        for (index, item) in items.iter().enumerate() {
+            if let Some(from) = item.get("from") {
+                assert!(
+                    (from.as_u64().unwrap() as usize) < index,
+                    "parent comes first"
+                );
+            }
+        }
+        for row in got.json["gaps"].as_array().into_iter().flatten() {
+            assert!((row["from"].as_u64().unwrap() as usize) < items.len());
+        }
+        let total = items.len() as u64 + got.json["omitted"]["items"].as_u64().unwrap();
+        assert_eq!(*listed_plus_omitted.get_or_insert(total), total);
+    }
+    assert_eq!(listed_plus_omitted, Some(25));
+}
+
+#[test]
+fn a_budget_of_five_is_a_typed_error() {
+    let fixture = Fixture::open("shipping", "budget-five");
+    let handles = handles();
+    let got = ask(
+        &fixture,
+        &handles,
+        "explore",
+        &[("q", "fiori:app/webapp"), ("budget", "5")],
+    );
+    assert_eq!(got.status, 422);
+    assert_eq!(got.json["error"], "budget too small");
+    assert!(got.json["needed"].as_u64().unwrap() > 5);
+    assert_eq!(got.json.as_object().unwrap().len(), 2);
+}
+
+#[test]
+fn a_second_checkout_with_the_same_names_changes_no_byte() {
+    let fixture = Fixture::open("shop", "second-checkout");
+    let handles = handles();
+    let queries: [(&str, Vec<(&str, &str)>); 4] = [
+        ("find", vec![("q", "submitOrder"), ("budget", "150")]),
+        (
+            "explore",
+            vec![
+                ("q", "ts:web/src/checkout/CheckoutForm#CheckoutForm"),
+                ("budget", "180"),
+            ],
+        ),
+        ("impact", vec![("q", "ts:api/client#client")]),
+        ("context", vec![("q", "submit order form")]),
+    ];
+    let before: Vec<String> = queries
+        .iter()
+        .map(|(route, params)| ask(&fixture, &handles, route, params).body)
+        .collect();
+
+    let copy = fixture.root.parent().unwrap().join("shop-copy");
+    let _ = fs::remove_dir_all(&copy);
+    copy_dir(&fixture.root, &copy);
+    let other = fixture.registry.register(&copy, "other").unwrap();
+    reconcile(&fixture.registry, &other, &analyzers::all(), Mode::Quick).unwrap();
+
+    for ((route, params), first) in queries.iter().zip(&before) {
+        let again = ask(&fixture, &handles, route, params);
+        assert_eq!(&again.body, first, "{route} changed");
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn context_seeds_by_words_and_puts_tests_last() {
+    let fixture = Fixture::open("shop", "context");
+    let handles = handles();
+    let answer = ok(
+        &fixture,
+        &handles,
+        "context",
+        &[("q", "submit order form"), ("budget", "20000")],
+    );
+    let items = answer["items"].as_array().unwrap();
+    assert_eq!(
+        items[0]["key"], "ts:api/client#Order",
+        "an exact name wins over counts"
+    );
+    let seeds: Vec<&str> = items
+        .iter()
+        .filter(|item| item.get("from").is_none())
+        .map(|item| item["key"].as_str().unwrap())
+        .collect();
+    // Exact names first (Order, and submit for the word "submit"), then the best counts by path.
+    assert_eq!(
+        seeds,
+        [
+            "ts:api/client#Order",
+            "ts:api/client#client.submit",
+            "ts:legacy/submitOrder",
+            "ts:legacy/submitOrder#submitOrder",
+            "ts:orders/submitOrder",
+        ]
+    );
+    for (seed, _) in seeds.iter().enumerate() {
+        let neighbours: Vec<&Value> = items
+            .iter()
+            .filter(|item| item["from"] == seed as u64)
+            .collect();
+        let tests: Vec<usize> = neighbours
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item["key"].as_str().unwrap().contains("#test:"))
+            .map(|(index, _)| index)
+            .collect();
+        if let Some(first) = tests.first() {
+            assert_eq!(
+                *first,
+                neighbours.len() - tests.len(),
+                "tests come last among seed {seed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_handle_expands_its_range_and_pages_with_next() {
+    let fixture = Fixture::open("shop", "expand");
+    let handles = handles();
+    let found = ok(&fixture, &handles, "find", &[("q", "submitOrder")]);
+    let handle = found["items"][3]["handle"].as_str().unwrap().to_string();
+    let expanded = ok(&fixture, &handles, "expand", &[("handle", &handle)]);
+    assert_eq!(expanded["at"], "orders/submitOrder.ts:4-6");
+    assert_eq!(
+        expanded["source"],
+        "export async function submitOrder(order: Order): Promise<void> {\n  await client.submit(order);\n}"
+    );
+    assert!(expanded.get("next").is_none());
+
+    let gaps = ok(&fixture, &handles, "find", &[("q", "Gaps")]);
+    let whole = gaps["items"][0]["handle"].as_str().unwrap().to_string();
+    let expected = fs::read_to_string(fixture.root.join("web/src/checkout/Gaps.tsx")).unwrap();
+    let mut lines = Vec::new();
+    let mut next = whole;
+    let mut pages = 0;
+    loop {
+        let page = ok(
+            &fixture,
+            &handles,
+            "expand",
+            &[("handle", &next), ("budget", "160")],
+        );
+        pages += 1;
+        assert!(pages < 64, "paging does not end");
+        let source = page["source"].as_str().unwrap();
+        if !source.is_empty() {
+            lines.extend(source.split('\n').map(str::to_string));
+        }
+        match page["next"].as_str() {
+            Some(handle) => next = handle.to_string(),
+            None => break,
+        }
+    }
+    assert!(pages >= 2, "a small budget splits the range");
+    assert_eq!(lines.join("\n"), expected.trim_end_matches('\n'));
+}
+
+#[test]
+fn stale_and_prefix_snapshots_are_checked() {
+    let fixture = Fixture::open("shop", "snapshot");
+    let handles = handles();
+    let answer = ok(&fixture, &handles, "find", &[("q", "submitOrder")]);
+    let snapshot = answer["snapshot"].as_str().unwrap().to_string();
+    assert_eq!(snapshot.len(), 16);
+    ok(
+        &fixture,
+        &handles,
+        "find",
+        &[("q", "submitOrder"), ("snapshot", &snapshot)],
+    );
+    ok(
+        &fixture,
+        &handles,
+        "find",
+        &[("q", "submitOrder"), ("snapshot", &snapshot[..16])],
+    );
+    let stale = ask(
+        &fixture,
+        &handles,
+        "find",
+        &[("q", "submitOrder"), ("snapshot", "0000000000000000")],
+    );
+    assert_eq!(stale.status, 409);
+    assert_eq!(stale.json["error"], "stale snapshot");
+    assert_eq!(stale.json["snapshot"], snapshot);
+}
+
+#[test]
+fn handles_are_refused_when_unknown_or_from_another_principal() {
+    let fixture = Fixture::open("shop", "handle-refusal");
+    let handles = handles();
+    let found = ok(&fixture, &handles, "find", &[("q", "submitOrder")]);
+    let handle = found["items"][3]["handle"].as_str().unwrap().to_string();
+    let unknown = ask(&fixture, &handles, "expand", &[("handle", "0123456789ab")]);
+    assert_eq!(unknown.status, 410);
+    assert_eq!(unknown.json["error"], "unknown or expired handle");
+    let other = ask_as(
+        &fixture.registry,
+        &fixture.root,
+        &handles,
+        "principal-b",
+        "expand",
+        &[("handle", &handle)],
+    );
+    assert_eq!(other.status, 410);
+    assert_eq!(
+        other.body, unknown.body,
+        "another principal looks like an unknown handle"
+    );
+}
+
+#[test]
+fn bad_parameters_are_400_and_unknown_checkouts_404() {
+    let fixture = Fixture::open("shop", "params");
+    let handles = handles();
+    let long = "x".repeat(300);
+    let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("find", vec![]),
+        ("find", vec![("q", "")]),
+        ("find", vec![("q", long.as_str())]),
+        ("find", vec![("q", "submitOrder"), ("budget", "0")]),
+        ("find", vec![("q", "submitOrder"), ("budget", "20001")]),
+        ("find", vec![("q", "submitOrder"), ("budget", "lots")]),
+        (
+            "find",
+            vec![("q", "submitOrder"), ("tokenizer", "tiktoken")],
+        ),
+        ("find", vec![("q", "submitOrder"), ("depth", "3")]),
+        ("find", vec![("q", "submitOrder"), ("snapshot", "abc")]),
+        ("find", vec![("q", "submitOrder"), ("surprise", "1")]),
+        ("explore", vec![("q", "x"), ("depth", "13")]),
+        ("explore", vec![("q", "x"), ("depth", "0")]),
+        ("expand", vec![("handle", "xyz")]),
+        ("expand", vec![("handle", "0123456789ab"), ("q", "x")]),
+    ];
+    for (route, params) in cases {
+        let got = ask(&fixture, &handles, route, &params);
+        assert_eq!(got.status, 400, "{route} {params:?}: {}", got.body);
+        assert!(got.json["error"].is_string(), "{route}: a reason is given");
+    }
+    let outside = fixture.root.parent().unwrap().join("nowhere");
+    let missing = ask_as(
+        &fixture.registry,
+        &outside,
+        &handles,
+        PRINCIPAL,
+        "find",
+        &[("q", "submitOrder")],
+    );
+    assert_eq!(missing.status, 404);
+    let relative = ask_as(
+        &fixture.registry,
+        Path::new("relative/dir"),
+        &handles,
+        PRINCIPAL,
+        "find",
+        &[("q", "submitOrder")],
+    );
+    assert_eq!(relative.status, 400);
+}
+
+#[test]
+fn the_estimate_stays_between_o200k_and_twice_over_the_suite_answers() {
+    let fixture = Fixture::open("shipping", "ratio");
+    let handles = handles();
+    let mut low = f64::MAX;
+    let mut high = 0f64;
+    let mut seen = 0;
+    let questions: [(&str, Vec<(&str, &str)>); 5] = [
+        ("find", vec![("q", "ShipmentID")]),
+        ("explore", vec![("q", "fiori:app/webapp")]),
+        ("impact", vec![("q", "sap:ERP/DATA/ZSHIPMENT")]),
+        ("impact", vec![("q", "sap:ERP/CLAS//ACME/BP_SHIPMENT")]),
+        ("context", vec![("q", "shipment carrier freight")]),
+    ];
+    for (route, params) in &questions {
+        for budget in ["150", "500", "1500", "4000"] {
+            let mut params = params.clone();
+            params.push(("budget", budget));
+            let got = ask(&fixture, &handles, route, &params);
+            if got.status != 200 {
+                continue;
+            }
+            seen += 1;
+            let ratio = estimate(&got.body) as f64 / o200k(&got.body) as f64;
+            low = low.min(ratio);
+            high = high.max(ratio);
+        }
+    }
+    assert!(seen >= 16, "enough answers were measured");
+    eprintln!("estimate / o200k_base over {seen} answers: smallest {low:.3}, largest {high:.3}");
+    assert!(low >= 1.0 && high <= 2.0);
+}

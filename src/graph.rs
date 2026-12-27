@@ -95,7 +95,8 @@ pub enum LocateError {
     Db(rusqlite::Error),
 }
 
-const LOCATIONS: &str = "SELECT f.path, f.name, f.kind, f.key, f.start_line, f.end_line, \
+pub(crate) const LOCATIONS: &str =
+    "SELECT f.path, f.name, f.kind, f.key, f.start_line, f.end_line, \
     fl.facts_digest IS NOT fl.digest \
     FROM fact f JOIN file fl ON fl.checkout_id = f.checkout_id AND fl.path = f.path";
 
@@ -108,6 +109,11 @@ pub(crate) fn now_millis() -> i64 {
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// `text` as one quoted FTS phrase, with inner quotes doubled.
+pub(crate) fn phrase(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\"\""))
 }
 
 /// The snapshot as stored, or computed from the file rows when nothing is stored.
@@ -196,7 +202,7 @@ impl Registry {
             return Ok(Vec::new());
         }
         // ponytail: the trigram index matches nothing for text under three characters. Upgrade path: a LIKE fallback for short text.
-        let phrase = format!("\"{}\"", text.replace('"', "\"\""));
+        let phrase = phrase(text);
         let conn = self.conn();
         let sql = format!(
             "{LOCATIONS} JOIN fact_search ON fact_search.rowid = f.id \
@@ -305,26 +311,7 @@ impl Registry {
 
     /// Notes on `subject`. A note is stale when cited evidence changed or is gone.
     pub fn annotations(&self, checkout: &str, subject: &str) -> rusqlite::Result<Vec<Annotation>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT a.id, a.subject, a.body, a.origin, a.created_at, EXISTS ( \
-                SELECT 1 FROM annotation_evidence e WHERE e.annotation_id = a.id AND NOT EXISTS ( \
-                    SELECT 1 FROM file f WHERE f.checkout_id = a.checkout_id \
-                    AND f.path = e.path AND f.digest = e.digest AND e.digest <> '')) \
-             FROM annotation a WHERE a.checkout_id = ?1 AND a.subject = ?2 \
-             ORDER BY a.created_at, a.id",
-        )?;
-        let rows = stmt.query_map(params![checkout, subject], |row| {
-            Ok(Annotation {
-                id: row.get(0)?,
-                subject: row.get(1)?,
-                body: row.get(2)?,
-                origin: row.get(3)?,
-                created_at: row.get(4)?,
-                stale: row.get(5)?,
-            })
-        })?;
-        rows.collect()
+        annotations_in(&self.conn(), checkout, subject)
     }
 
     /// Indexing state of a checkout, or None before its first pass starts.
@@ -390,7 +377,34 @@ impl Registry {
     }
 }
 
-fn links(
+/// Notes on `subject` in one checkout, read on `conn`.
+pub(crate) fn annotations_in(
+    conn: &Connection,
+    checkout: &str,
+    subject: &str,
+) -> rusqlite::Result<Vec<Annotation>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.subject, a.body, a.origin, a.created_at, EXISTS ( \
+                SELECT 1 FROM annotation_evidence e WHERE e.annotation_id = a.id AND NOT EXISTS ( \
+                    SELECT 1 FROM file f WHERE f.checkout_id = a.checkout_id \
+                    AND f.path = e.path AND f.digest = e.digest AND e.digest <> '')) \
+             FROM annotation a WHERE a.checkout_id = ?1 AND a.subject = ?2 \
+             ORDER BY a.created_at, a.id",
+    )?;
+    let rows = stmt.query_map(params![checkout, subject], |row| {
+        Ok(Annotation {
+            id: row.get(0)?,
+            subject: row.get(1)?,
+            body: row.get(2)?,
+            origin: row.get(3)?,
+            created_at: row.get(4)?,
+            stale: row.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub(crate) fn links(
     conn: &Connection,
     checkout: &str,
     column: &str,
@@ -478,7 +492,11 @@ fn resolve(conn: &Connection, checkout: &str, key: &str) -> rusqlite::Result<Vec
 }
 
 /// `key` and every key that resolves to it through forwarding modules.
-fn aliases(conn: &Connection, checkout: &str, key: &str) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn aliases(
+    conn: &Connection,
+    checkout: &str,
+    key: &str,
+) -> rusqlite::Result<Vec<String>> {
     let mut keys = vec![key.to_string()];
     let Some((_, name)) = forwardable(key) else {
         return Ok(keys);
@@ -505,7 +523,7 @@ fn aliases(conn: &Connection, checkout: &str, key: &str) -> rusqlite::Result<Vec
     Ok(keys)
 }
 
-fn location_row(row: &rusqlite::Row) -> rusqlite::Result<Location> {
+pub(crate) fn location_row(row: &rusqlite::Row) -> rusqlite::Result<Location> {
     Ok(Location {
         path: row.get(0)?,
         name: row.get(1)?,
