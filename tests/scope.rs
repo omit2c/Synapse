@@ -43,3 +43,15 @@ fn hides_old_locations_even_without_a_revision_hint() {
         assert_eq!(locate(&scope(), hint, "submit", &rows), Ok(vec![&rows[1]]));
     }
 }
+
+#[test]
+fn sorts_by_path_then_line_and_removes_duplicate_locations() {
+    let rows = [
+        evidence("shop-main", "b.ts", 7),
+        evidence("shop-main", "a.ts", 11),
+        evidence("shop-main", "a.ts", 7),
+        evidence("shop-main", "a.ts", 7),
+    ];
+    let hits = locate(&scope(), None, "submit", &rows).unwrap();
+    assert_eq!(hits, vec![&rows[2], &rows[1], &rows[0]]);
+}

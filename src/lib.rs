@@ -27,9 +27,13 @@ pub fn locate<'a>(
     if matches!(expected, Some(id) if id != scope.current) {
         return Err(LookupError::StaleSnapshot);
     }
-    Ok(rows.iter().filter(|row| {
-        row.checkout == scope.checkout
-            && row.snapshot == scope.current
-            && row.symbol == symbol
-    }).collect())
+    let mut hits: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.checkout == scope.checkout && row.snapshot == scope.current && row.symbol == symbol
+        })
+        .collect();
+    hits.sort_unstable_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
+    hits.dedup();
+    Ok(hits)
 }
