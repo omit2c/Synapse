@@ -473,7 +473,11 @@ fn forwardable(key: &str) -> Option<(&str, &str)> {
 }
 
 /// Keys of the facts `key` stands for: its own, else the nearest ones its module forwards to.
-fn resolve(conn: &Connection, checkout: &str, key: &str) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn resolve(
+    conn: &Connection,
+    checkout: &str,
+    key: &str,
+) -> rusqlite::Result<Vec<String>> {
     if defined(conn, checkout, key)? {
         return Ok(vec![key.to_string()]);
     }

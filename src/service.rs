@@ -15,6 +15,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
+use crate::assets;
 use crate::auth;
 use crate::graph;
 use crate::query::{self, Handles};
@@ -27,6 +28,11 @@ const BODY_LIMIT: usize = 64 * 1024;
 const UNAUTHORIZED: &str = "unauthorized\n";
 const FORBIDDEN: &str = "forbidden\n";
 const NOT_FOUND: &str = "not found\n";
+const NO_INTERFACE: &str =
+    "Synapse local service\nThis build has no web interface. See docs/explorer.md.\n";
+/// Pages load nothing from elsewhere and run no inline script.
+const CONTENT_POLICY: &str = "default-src 'self'; img-src 'self' data: blob:; object-src 'none'; \
+     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const INTERNAL: &str = "internal error\n";
 const HANDLE_TTL: Duration = Duration::from_secs(60 * 60);
 const HANDLE_LIMIT: usize = 10_000;
@@ -158,6 +164,10 @@ async fn handle(State(app): State<Arc<AppState>>, request: Request) -> Response 
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_POLICY),
+    );
     response
 }
 
@@ -230,11 +240,18 @@ async fn route(app: &AppState, parts: &Parts, body: Body, principal: &str) -> Re
         return reason(StatusCode::BAD_REQUEST, "invalid query string");
     };
     match (&parts.method, parts.uri.path()) {
-        (&Method::GET, "/") => text(StatusCode::OK, "Synapse local service\n"),
         (&Method::GET, "/login") => login(app, query),
         (&Method::GET, "/api/status") => status(app),
         (&Method::POST, "/api/checkouts") => register(app, body).await,
         (&Method::GET, "/api/resolve") => resolve(app, query),
+        (&Method::GET, path) => match assets::get(path) {
+            Some((kind, bytes)) => Response::builder()
+                .header(header::CONTENT_TYPE, kind)
+                .body(Body::from(bytes))
+                .expect("valid response"),
+            None if path == "/" => text(StatusCode::OK, NO_INTERFACE),
+            None => text(StatusCode::NOT_FOUND, NOT_FOUND),
+        },
         _ => text(StatusCode::NOT_FOUND, NOT_FOUND),
     }
 }

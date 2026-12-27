@@ -1,0 +1,64 @@
+@import "tailwindcss";
+
+/* Dark ground, pale nerve cells, one warm accent for the selection. The breakpoints are the
+   old max-width queries: max-tablet is up to 899px, max-desk up to 1279px, max-phone up to 480px. */
+@theme {
+  --color-ground: #07090a;
+  --color-panel: #101313;
+  --color-field: #0c1011;
+  --color-code: #0a0d0e;
+  --color-ink: #f6f2e8;
+  --color-muted: #b1b5b3;
+  --color-dim: #6f7b7d;
+  --color-accent: #ffa452;
+  --color-accent-ink: #ffc18d;
+  --color-code-ink: #f0d7be;
+  --color-error: #ffb4a0;
+  --color-rule: rgba(255, 255, 255, 0.14);
+  --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-serif: Georgia, "Times New Roman", serif;
+  --font-mono: ui-monospace, Menlo, Consolas, monospace;
+  --breakpoint-tablet: 900px;
+  --breakpoint-desk: 1280px;
+  --breakpoint-phone: 481px;
+}
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-ground font-sans text-ink overflow-hidden;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+
+  p {
+    margin: 1em 0;
+  }
+
+  button {
+    @apply cursor-pointer px-1 py-1.5;
+  }
+
+  button:disabled {
+    @apply cursor-default opacity-50;
+  }
+
+  button:hover,
+  a:hover {
+    @apply text-accent-ink;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+}

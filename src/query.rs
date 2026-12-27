@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::budget::{self, Fitted};
 use crate::graph::{self, Link, Location, LOCATIONS};
+use crate::map;
 use crate::registry::{Checkout, Registry, ResolveError};
 
 /// The most nodes one query may gather. Reaching it sets `limited`.
@@ -44,6 +45,7 @@ pub struct Params {
     snapshot: Option<String>,
     tokenizer: Option<String>,
     depth: Option<String>,
+    within: Option<String>,
 }
 
 /// An HTTP status and a JSON body. Errors are bodies with an `error` field.
@@ -146,6 +148,26 @@ impl Handles {
     }
 }
 
+/// Stores a handle for one fact and returns it.
+pub(crate) fn issue(
+    handles: &Mutex<Handles>,
+    principal: &str,
+    checkout: &str,
+    snapshot: &str,
+    key: &str,
+    (path, start, end): (&str, u32, u32),
+) -> String {
+    lock(handles).remember(Record {
+        principal: principal.to_string(),
+        checkout: checkout.to_string(),
+        snapshot: snapshot.to_string(),
+        key: key.to_string(),
+        path: path.to_string(),
+        start,
+        end,
+    })
+}
+
 fn lock(handles: &Mutex<Handles>) -> MutexGuard<'_, Handles> {
     handles.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -181,7 +203,7 @@ fn fail(status: u16, body: Value) -> Reply {
     }
 }
 
-fn reason(status: u16, message: &str) -> Reply {
+pub(crate) fn reason(status: u16, message: &str) -> Reply {
     fail(status, json!({ "error": message }))
 }
 
@@ -285,7 +307,7 @@ impl Request {
 pub fn is_route(path: &str) -> bool {
     matches!(
         path,
-        "/api/find" | "/api/explore" | "/api/impact" | "/api/context" | "/api/expand"
+        "/api/find" | "/api/explore" | "/api/impact" | "/api/context" | "/api/expand" | "/api/map"
     )
 }
 
@@ -295,6 +317,12 @@ pub fn answer(registry: &Registry, handles: &Mutex<Handles>, principal: &str, ur
         Ok(Query(params)) => params,
         Err(error) => return reason(400, &format!("invalid parameters: {error}")),
     };
+    if uri.path() == "/api/map" {
+        return map(registry, handles, principal, params);
+    }
+    if params.within.is_some() {
+        return reason(400, "within is a parameter of map only");
+    }
     let request = match Request::parse(uri.path(), params) {
         Ok(request) => request,
         Err(reply) => return reply,
@@ -326,6 +354,31 @@ pub fn answer(registry: &Registry, handles: &Mutex<Handles>, principal: &str, ur
     }
 }
 
+fn map(registry: &Registry, handles: &Mutex<Handles>, principal: &str, params: Params) -> Reply {
+    let others = [
+        &params.q,
+        &params.handle,
+        &params.budget,
+        &params.snapshot,
+        &params.tokenizer,
+        &params.depth,
+    ];
+    if others.iter().any(|other| other.is_some()) {
+        return reason(400, "map takes path, workspace and within only");
+    }
+    let Some(path) = params.path.filter(|path| Path::new(path).is_absolute()) else {
+        return reason(400, "path must be an absolute path");
+    };
+    map::answer(
+        registry,
+        handles,
+        principal,
+        Path::new(&path),
+        params.workspace.as_deref(),
+        params.within.as_deref().unwrap_or(""),
+    )
+}
+
 struct Search {
     kind: Kind,
     text: String,
@@ -336,7 +389,7 @@ struct Search {
     depth: u32,
 }
 
-fn resolve_error(error: ResolveError) -> Reply {
+pub(crate) fn resolve_error(error: ResolveError) -> Reply {
     match error {
         ResolveError::NotRegistered => reason(404, "not registered"),
         ResolveError::Ambiguous(workspaces) => fail(
@@ -351,7 +404,7 @@ fn resolve_error(error: ResolveError) -> Reply {
     }
 }
 
-fn internal(error: impl std::fmt::Display) -> Reply {
+pub(crate) fn internal(error: impl std::fmt::Display) -> Reply {
     eprintln!("synapse: {error}");
     reason(500, "internal error")
 }
@@ -509,7 +562,7 @@ fn stale(current: &str) -> Reply {
 }
 
 /// The indexing state when it is not `ready`. Before the first pass there is no row, which reads as `indexing`.
-fn index_state(conn: &Connection, checkout: &str) -> rusqlite::Result<Option<String>> {
+pub(crate) fn index_state(conn: &Connection, checkout: &str) -> rusqlite::Result<Option<String>> {
     let state: Option<String> = conn
         .query_row(
             "SELECT state FROM index_state WHERE checkout_id = ?1",
