@@ -225,12 +225,15 @@ pub fn render_resume(body: &str) -> String {
     } else {
         "open"
     };
+    let saves = text_of(&task, "saves");
+    let noun = if saves == "1" { "save" } else { "saves" };
     let mut out = format!(
-        "{} ({}, {}, {} saves, last saved by {})\n",
+        "{} ({}, {}, {} {}, last saved by {})\n",
         text_of(&task, "title"),
         text_of(&task, "id"),
         state,
-        text_of(&task, "saves"),
+        saves,
+        noun,
         text_of(&task, "by")
     );
     if let Some(index) = value.get("state").and_then(Value::as_str) {
