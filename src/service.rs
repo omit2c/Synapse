@@ -1,0 +1,330 @@
+use std::fmt::Display;
+use std::fs::{self, OpenOptions, TryLockError};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::extract::{Query, Request, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::Response;
+use axum::Router;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::net::TcpListener;
+
+use crate::auth;
+use crate::registry::{RegisterError, Registry, ResolveError};
+
+const LOCK_FILE: &str = "service.lock";
+const INFO_FILE: &str = "service.json";
+const SESSION_COOKIE: &str = "synapse_session";
+const BODY_LIMIT: usize = 64 * 1024;
+const UNAUTHORIZED: &str = "unauthorized\n";
+const FORBIDDEN: &str = "forbidden\n";
+const NOT_FOUND: &str = "not found\n";
+const INTERNAL: &str = "internal error\n";
+
+#[derive(Serialize, Deserialize)]
+struct ServiceInfo {
+    port: u16,
+}
+
+pub struct AppState {
+    registry: Registry,
+    port: u16,
+}
+
+/// The port of a running service, or None. Trusted only while its lock is held.
+pub fn running_port(state_dir: &Path) -> Option<u16> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(state_dir.join(LOCK_FILE))
+        .ok()?;
+    match lock.try_lock() {
+        Err(TryLockError::WouldBlock) => read_port(state_dir),
+        _ => None,
+    }
+}
+
+fn read_port(state_dir: &Path) -> Option<u16> {
+    let text = fs::read_to_string(state_dir.join(INFO_FILE)).ok()?;
+    serde_json::from_str::<ServiceInfo>(&text)
+        .ok()
+        .map(|info| info.port)
+}
+
+/// Runs the service until SIGINT, SIGTERM or Ctrl-C. A second instance on the same state directory fails.
+pub fn run(state_dir: &Path, port: u16) -> Result<(), String> {
+    let registry = Registry::open(state_dir).map_err(|error| error.to_string())?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(state_dir.join(LOCK_FILE))
+        .map_err(|error| error.to_string())?;
+    // `status` probes this lock for an instant, so only a lasting hold means another service.
+    let mut attempt = lock.try_lock();
+    for _ in 0..10 {
+        if !matches!(attempt, Err(TryLockError::WouldBlock)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        attempt = lock.try_lock();
+    }
+    match attempt {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Err(match read_port(state_dir) {
+                Some(port) => format!("already running at http://127.0.0.1:{port}"),
+                None => "already running".to_string(),
+            })
+        }
+        Err(TryLockError::Error(error)) => return Err(error.to_string()),
+    }
+    auth::ensure_credential(state_dir).map_err(|error| error.to_string())?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    runtime.block_on(serve(registry, port))
+}
+
+async fn serve(registry: Registry, port: u16) -> Result<(), String> {
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .await
+        .map_err(|error| format!("cannot listen on 127.0.0.1:{port}: {error}"))?;
+    let bound = listener
+        .local_addr()
+        .map_err(|error| error.to_string())?
+        .port();
+    let info_path = registry.state_dir().join(INFO_FILE);
+    let info =
+        serde_json::to_string(&ServiceInfo { port: bound }).map_err(|error| error.to_string())?;
+    fs::write(&info_path, info).map_err(|error| error.to_string())?;
+    println!("synapse listening on http://127.0.0.1:{bound}");
+
+    let app = Router::new()
+        .fallback(handle)
+        .with_state(Arc::new(AppState {
+            registry,
+            port: bound,
+        }));
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+    let _ = fs::remove_file(&info_path);
+    result.map_err(|error| error.to_string())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut ctrl_break = tokio::signal::windows::ctrl_break().expect("Ctrl-Break handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = ctrl_break.recv() => {}
+        }
+    }
+}
+
+// ponytail: registry calls block the async runtime while they hold the connection mutex. Fine for one local user; upgrade with spawn_blocking or a pool.
+async fn handle(State(app): State<Arc<AppState>>, request: Request) -> Response {
+    let mut response = respond(&app, request).await;
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+async fn respond(app: &AppState, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let headers = &parts.headers;
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let loopback = format!("127.0.0.1:{}", app.port);
+    let localhost = format!("localhost:{}", app.port);
+    if host != loopback && host != localhost {
+        return text(StatusCode::FORBIDDEN, FORBIDDEN);
+    }
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        if origin.to_str().ok() != Some(format!("http://{host}").as_str()) {
+            return text(StatusCode::FORBIDDEN, FORBIDDEN);
+        }
+    }
+
+    let path = parts.uri.path();
+    if path == "/api" || path.starts_with("/api/") {
+        let bearer = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|token| auth::bearer_matches(app.registry.state_dir(), token));
+        if !bearer {
+            let session = match session_cookie(headers) {
+                Some(token) => match app.registry.session_is_valid(token) {
+                    Ok(valid) => valid,
+                    Err(error) => return internal(error),
+                },
+                None => false,
+            };
+            if !session {
+                return text(StatusCode::UNAUTHORIZED, UNAUTHORIZED);
+            }
+            let read_only = parts.method == Method::GET || parts.method == Method::HEAD;
+            if !read_only && !headers.contains_key(header::ORIGIN) {
+                return text(StatusCode::FORBIDDEN, FORBIDDEN);
+            }
+        }
+    }
+    route(app, &parts, body).await
+}
+
+async fn route(app: &AppState, parts: &Parts, body: Body) -> Response {
+    let Ok(Query(query)) = Query::<Params>::try_from_uri(&parts.uri) else {
+        return reason(StatusCode::BAD_REQUEST, "invalid query string");
+    };
+    match (&parts.method, parts.uri.path()) {
+        (&Method::GET, "/") => text(StatusCode::OK, "Synapse local service\n"),
+        (&Method::GET, "/login") => login(app, query),
+        (&Method::GET, "/api/status") => status(app),
+        (&Method::POST, "/api/checkouts") => register(app, body).await,
+        (&Method::GET, "/api/resolve") => resolve(app, query),
+        _ => text(StatusCode::NOT_FOUND, NOT_FOUND),
+    }
+}
+
+#[derive(Deserialize)]
+struct Params {
+    code: Option<String>,
+    path: Option<String>,
+    workspace: Option<String>,
+}
+
+fn login(app: &AppState, query: Params) -> Response {
+    let Some(code) = query.code else {
+        return text(StatusCode::UNAUTHORIZED, UNAUTHORIZED);
+    };
+    match app.registry.redeem_login_code(&code) {
+        Ok(Some(session)) => Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header(header::LOCATION, "/")
+            .header(
+                header::SET_COOKIE,
+                format!(
+                    "{SESSION_COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+                    auth::SESSION_SECONDS
+                ),
+            )
+            .body(Body::empty())
+            .expect("valid response"),
+        Ok(None) => text(StatusCode::UNAUTHORIZED, UNAUTHORIZED),
+        Err(error) => internal(error),
+    }
+}
+
+fn status(app: &AppState) -> Response {
+    match app.registry.list() {
+        Ok(checkouts) => json_response(
+            StatusCode::OK,
+            json!({"version": env!("CARGO_PKG_VERSION"), "checkouts": checkouts}),
+        ),
+        Err(error) => internal(error),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewCheckout {
+    root: String,
+    workspace: String,
+}
+
+async fn register(app: &AppState, body: Body) -> Response {
+    let Ok(bytes) = to_bytes(body, BODY_LIMIT).await else {
+        return reason(StatusCode::BAD_REQUEST, "request body is too large");
+    };
+    let Ok(new) = serde_json::from_slice::<NewCheckout>(&bytes) else {
+        return reason(
+            StatusCode::BAD_REQUEST,
+            "expected JSON with root and workspace",
+        );
+    };
+    match app.registry.register(Path::new(&new.root), &new.workspace) {
+        Ok(checkout) => json_response(StatusCode::OK, json!(checkout)),
+        Err(RegisterError::Io(error)) => internal(error),
+        Err(RegisterError::Db(error)) => internal(error),
+        Err(other) => reason(StatusCode::BAD_REQUEST, &other.to_string()),
+    }
+}
+
+fn resolve(app: &AppState, query: Params) -> Response {
+    let Some(path) = query.path.filter(|path| Path::new(path).is_absolute()) else {
+        return reason(StatusCode::BAD_REQUEST, "path must be an absolute path");
+    };
+    match app
+        .registry
+        .resolve(Path::new(&path), query.workspace.as_deref())
+    {
+        Ok(checkout) => json_response(StatusCode::OK, json!(checkout)),
+        Err(ResolveError::NotRegistered) => reason(StatusCode::NOT_FOUND, "not registered"),
+        Err(ResolveError::Ambiguous(workspaces)) => json_response(
+            StatusCode::CONFLICT,
+            json!({"error": "registered in several workspaces", "workspaces": workspaces}),
+        ),
+        Err(ResolveError::Escapes) => reason(StatusCode::FORBIDDEN, "path leaves its checkout"),
+        Err(ResolveError::Io(error)) => internal(error),
+        Err(ResolveError::Db(error)) => internal(error),
+    }
+}
+
+fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .find_map(|pair| pair.trim().strip_prefix("synapse_session="))
+}
+
+fn text(status: StatusCode, body: &'static str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Body::from(body))
+        .expect("valid response")
+}
+
+fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(value.to_string()))
+        .expect("valid response")
+}
+
+fn reason(status: StatusCode, message: &str) -> Response {
+    json_response(status, json!({ "error": message }))
+}
+
+fn internal(error: impl Display) -> Response {
+    eprintln!("synapse: {error}");
+    text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL)
+}
