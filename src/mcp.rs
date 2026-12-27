@@ -146,13 +146,13 @@ fn tools() -> Value {
         },
         {
             "name": "save",
-            "description": "Save where a task stands: done and pending work, open questions, decisions and the evidence they cite. The task id it returns is what the user needs to resume the task.",
+            "description": "Save where a task stands: done and pending work, open questions, decisions and the evidence they cite. Give each list once, as one array with a string per entry. The answer holds the task id. Copy it exactly for the user, who needs it to resume the task.",
             "inputSchema": {"type": "object", "properties": {
                 "path": path.clone(),
                 "workspace": workspace.clone(),
                 "task": {"type": "string", "description": "Task to add to. Without it a new task starts and needs a title."},
                 "title": {"type": "string", "description": "One line of up to 200 characters."},
-                "done": list("Work that is finished."),
+                "done": list("Work that is finished, such as [\"first\", \"second\"]."),
                 "pending": list("Work still to do."),
                 "questions": list("Open questions."),
                 "decisions": list("Decisions taken, with the reason."),

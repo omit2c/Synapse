@@ -855,7 +855,10 @@ fn refused(entry: &str) -> Reply {
 }
 
 fn no_task() -> Reply {
-    query::reason(404, "no such task")
+    query::reason(
+        404,
+        "no such task in this project. The id may be mistyped, so ask the user for it: `synapse tasks` shows them every id",
+    )
 }
 
 fn json_reply(status: u16, value: Value) -> Reply {

@@ -478,6 +478,7 @@ fn tasks_are_private_to_their_project_and_resume_from_a_worktree() {
     let unknown = resume(&service, &[("task", "0123abcd"), ("path", root_text)]);
     let foreign = resume(&service, &[("task", &task_b), ("path", root_text)]);
     assert_eq!(unknown.status, 404, "{}", unknown.body);
+    assert!(unknown.body.contains("synapse tasks"), "{}", unknown.body);
     assert_eq!(foreign.status, 404, "{}", foreign.body);
     assert_eq!(unknown.body, foreign.body);
     let stolen = save(
