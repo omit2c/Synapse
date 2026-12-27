@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_synapse");
@@ -600,4 +600,145 @@ fn read_only_source_tree_registers_and_is_unchanged() {
     fs::set_permissions(shop.join("src"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(shop.join("src/app.ts"), fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(snapshot(&shop), before);
+}
+
+fn write_file(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn index_status(service: &Service) -> Value {
+    let bearer = service.bearer();
+    let reply = service.call(
+        "GET",
+        "/api/status",
+        &[("Authorization", bearer.as_str())],
+        "",
+    );
+    assert_eq!(reply.status, 200);
+    let value: Value = serde_json::from_str(&reply.body).unwrap();
+    value["checkouts"][0]["index"].clone()
+}
+
+fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(25));
+    }
+}
+
+/// `finished_at` and `done` of the index_state row, read from the state database.
+fn pass_record(state: &Path) -> Option<(Option<i64>, i64)> {
+    let conn = Connection::open(state.join("synapse.db")).unwrap();
+    conn.query_row("SELECT finished_at, done FROM index_state", [], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })
+    .optional()
+    .unwrap()
+}
+
+#[test]
+fn checkout_registered_by_another_process_becomes_ready() {
+    let base = scratch("indexed");
+    let state = base.join("state");
+    let shop = base.join("shop");
+    write_file(&shop.join("src/app.ts"), "export const x = 1;\n");
+    write_file(&shop.join("README.md"), "# shop\n");
+    let service = Service::start(&state);
+    assert!(index_status(&service).is_null());
+    cli_ok(
+        &state,
+        &["init", shop.to_str().unwrap(), "--workspace", "main"],
+    );
+    wait_until("ready", || {
+        let index = index_status(&service);
+        index["state"] == "ready" && index["files"] == 2
+    });
+    let listed = cli_ok(&state, &["status", "--json"]);
+    let value: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(value["checkouts"][0]["index"]["state"], "ready");
+}
+
+#[test]
+fn an_edit_changes_the_snapshot() {
+    let base = scratch("edit");
+    let state = base.join("state");
+    let shop = base.join("shop");
+    write_file(&shop.join("README.md"), "# shop\n");
+    cli_ok(
+        &state,
+        &["init", shop.to_str().unwrap(), "--workspace", "main"],
+    );
+    let service = Service::start(&state);
+    wait_until("first ready", || index_status(&service)["state"] == "ready");
+    let first = index_status(&service)["snapshot"].clone();
+    write_file(&shop.join("notes.txt"), "a new file\n");
+    wait_until("new snapshot", || {
+        let index = index_status(&service);
+        index["state"] == "ready" && index["snapshot"] != first && index["files"] == 2
+    });
+}
+
+#[test]
+fn idle_service_stops_doing_passes() {
+    let base = scratch("idle");
+    let state = base.join("state");
+    let shop = base.join("shop");
+    write_file(&shop.join("README.md"), "# shop\n");
+    cli_ok(
+        &state,
+        &["init", shop.to_str().unwrap(), "--workspace", "main"],
+    );
+    let service = Service::start(&state);
+    wait_until("ready", || index_status(&service)["state"] == "ready");
+    // Late events from creating the files are fine. Passes that trigger more passes never settle.
+    wait_until("three quiet seconds", || {
+        let settled = pass_record(&state);
+        sleep(Duration::from_secs(3));
+        pass_record(&state) == settled
+    });
+}
+
+// Not checked on Windows, where moving a watched directory may be refused.
+#[cfg(unix)]
+#[test]
+fn a_root_that_returns_is_watched_again() {
+    let base = scratch("returns");
+    let state = base.join("state");
+    let shop = base.join("shop");
+    write_file(&shop.join("README.md"), "# shop\n");
+    cli_ok(&state, &["init", shop.to_str().unwrap()]);
+    let service = Service::start(&state);
+    wait_until("ready", || index_status(&service)["state"] == "ready");
+    fs::rename(&shop, base.join("away")).unwrap();
+    wait_until("failed", || {
+        let index = index_status(&service);
+        index["state"] == "failed" && index["files"] == 1
+    });
+    fs::rename(base.join("away"), &shop).unwrap();
+    wait_until("ready again", || index_status(&service)["state"] == "ready");
+    write_file(&shop.join("notes.txt"), "after the return\n");
+    wait_until("the new file", || index_status(&service)["files"] == 2);
+}
+
+#[test]
+fn rebuild_runs_the_pass_again() {
+    let base = scratch("rebuild");
+    let state = base.join("state");
+    let shop = base.join("shop");
+    write_file(&shop.join("README.md"), "# shop\n");
+    cli_ok(
+        &state,
+        &["init", shop.to_str().unwrap(), "--workspace", "main"],
+    );
+    let service = Service::start(&state);
+    wait_until("ready", || index_status(&service)["state"] == "ready");
+    let before = pass_record(&state).and_then(|(finished, _)| finished);
+    let output = cli_ok(&state, &["rebuild", shop.to_str().unwrap()]);
+    assert!(output.contains("rebuild requested"), "{output}");
+    wait_until("second pass", || {
+        let finished = pass_record(&state).and_then(|(finished, _)| finished);
+        finished.is_some() && finished != before && index_status(&service)["state"] == "ready"
+    });
 }

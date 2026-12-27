@@ -1,6 +1,9 @@
 pub mod auth;
+pub mod graph;
+pub mod index;
 pub mod registry;
 pub mod service;
+pub mod watch;
 
 #[derive(Debug)]
 pub struct Scope {

@@ -13,7 +13,7 @@ Synapse is a local-first code navigation project for developers and coding agent
 
 ## What works today
 
-The local service registers source directories and worktrees, finds the checkout that contains a path, and answers authenticated requests on `127.0.0.1`. See [running the local service](docs/local.md).
+The local service registers source directories and worktrees, finds the checkout that contains a path, keeps a file index that follows edits, and answers authenticated requests on `127.0.0.1`. See [running the local service](docs/local.md).
 
 ```sh
 cargo run -- init path/to/project
@@ -22,7 +22,7 @@ cargo run -- serve
 
 The [Rust library](src/lib.rs) looks up an exact symbol in a set of source locations supplied by the caller. It isolates working trees, rejects stale snapshot requests and returns unique locations ordered by path and line. The caller is responsible for authorization.
 
-This is an early development snapshot. Automatic indexing, code queries, MCP integration and the web interface are on the [roadmap](docs/roadmap.md).
+This is an early development snapshot. Code queries, language analysis, MCP integration and the web interface are on the [roadmap](docs/roadmap.md).
 
 ## Try the lookup
 

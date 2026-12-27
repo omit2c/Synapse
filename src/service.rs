@@ -86,6 +86,7 @@ pub fn run(state_dir: &Path, port: u16) -> Result<(), String> {
         Err(TryLockError::Error(error)) => return Err(error.to_string()),
     }
     auth::ensure_credential(state_dir).map_err(|error| error.to_string())?;
+    crate::watch::spawn(state_dir.to_path_buf());
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     runtime.block_on(serve(registry, port))
 }
@@ -242,13 +243,25 @@ fn login(app: &AppState, query: Params) -> Response {
 }
 
 fn status(app: &AppState) -> Response {
-    match app.registry.list() {
-        Ok(checkouts) => json_response(
-            StatusCode::OK,
-            json!({"version": env!("CARGO_PKG_VERSION"), "checkouts": checkouts}),
-        ),
-        Err(error) => internal(error),
+    let checkouts = match app.registry.list() {
+        Ok(checkouts) => checkouts,
+        Err(error) => return internal(error),
+    };
+    let mut rows = Vec::with_capacity(checkouts.len());
+    for checkout in checkouts {
+        match app.registry.index_status(&checkout.id) {
+            Ok(index) => {
+                let mut row = json!(checkout);
+                row["index"] = json!(index);
+                rows.push(row);
+            }
+            Err(error) => return internal(error),
+        }
     }
+    json_response(
+        StatusCode::OK,
+        json!({"version": env!("CARGO_PKG_VERSION"), "checkouts": rows}),
+    )
 }
 
 #[derive(Deserialize)]
