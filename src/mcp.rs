@@ -111,14 +111,14 @@ fn client_name(params: &Value) -> String {
 }
 
 fn tools() -> Value {
-    let path = json!({"type": "string", "description": "Absolute path inside the checkout. Defaults to the adapter's directory."});
+    let path = json!({"type": "string", "description": "Absolute path inside the checkout. Give the folder or file you mean when a name exists in several places. Defaults to the adapter's directory."});
     let workspace = json!({"type": "string", "description": "Workspace, when the path is registered in several."});
     let budget =
         json!({"type": "integer", "minimum": 1, "maximum": 20000, "description": "Token budget."});
     let snapshot =
         json!({"type": "string", "description": "The snapshot the answer must come from."});
     let depth = json!({"type": "integer", "minimum": 1, "maximum": 12, "description": "How many edges deep to follow."});
-    let subject = json!({"type": "string", "description": "A fact key, name or handle."});
+    let subject = json!({"type": "string", "description": "A fact key, name or handle. Also `file#name` and ABAP `class=>method`."});
     let list = |description: &str| json!({"type": "array", "items": {"type": "string"}, "description": description});
     let search = |name: &str, description: &str, extra: Value| {
         let mut properties = json!({"q": subject.clone(), "path": path.clone(), "workspace": workspace.clone(), "budget": budget.clone(), "snapshot": snapshot.clone()});

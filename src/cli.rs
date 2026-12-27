@@ -137,6 +137,9 @@ pub fn render(body: &str) -> String {
     if let Some(state) = value.get("state").and_then(Value::as_str) {
         out += &format!("the index is {state}, so this answer may be incomplete\n");
     }
+    if let Some(hint) = value.get("hint").and_then(Value::as_str) {
+        out += &format!("hint: {hint}\n");
+    }
     let mut depths: Vec<usize> = Vec::new();
     for item in array(&value, "items") {
         let depth = item
