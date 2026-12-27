@@ -390,6 +390,42 @@ fn an_edit_made_just_before_a_save_is_not_reported_as_a_change() {
         json!([{"path": "orders/submitOrder.ts", "change": "edited"}]),
         "{after}"
     );
+    fs::write(
+        shop.root.join("orders/added.ts"),
+        "export const added = 1;\n",
+    )
+    .unwrap();
+    fs::remove_file(shop.root.join("legacy/submitOrder.ts")).unwrap();
+    let after = body_of(&resume(&shop.service, &[("task", &task), ("path", &root)]));
+    assert_eq!(
+        after["changed"],
+        json!([
+            {"path": "legacy/submitOrder.ts", "change": "removed"},
+            {"path": "orders/added.ts", "change": "added"},
+            {"path": "orders/submitOrder.ts", "change": "edited"}
+        ]),
+        "{after}"
+    );
+}
+
+/// The watcher notices the same edit a little later, so its own pass must not get in the way.
+#[test]
+fn a_save_at_any_moment_after_an_edit_finds_the_index_ready() {
+    let shop = setup("moments");
+    let root = shop.root.to_str().unwrap().to_string();
+    let file = shop.root.join("orders/submitOrder.ts");
+    let text = fs::read_to_string(&file).unwrap();
+    for round in 0..16u64 {
+        fs::write(&file, format!("{text}// round {round}\n")).unwrap();
+        sleep(Duration::from_millis(round * 30));
+        let saved = save(
+            &shop.service,
+            json!({"path": root, "title": "Round", "done": ["edited"]}),
+        );
+        let task = task_of(&saved);
+        let body = body_of(&resume(&shop.service, &[("task", &task), ("path", &root)]));
+        assert!(body.get("changed").is_none(), "round {round}: {body}");
+    }
 }
 
 #[test]

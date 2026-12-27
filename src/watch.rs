@@ -126,13 +126,15 @@ impl Indexer {
     }
 
     /// Runs a Quick pass for one checkout, learning it first when it is new. The answer that waits
-    /// then reads the rows that pass wrote.
+    /// then reads the rows that pass wrote. It covers a waiting pass, which would otherwise start
+    /// while the answer is read.
     fn refresh(&mut self, id: &str) {
         if !self.known.contains_key(id) {
             self.tick();
         }
         if let Some(checkout) = self.known.get(id).cloned() {
-            self.pass(&checkout, Mode::Quick);
+            let mode = self.pending.remove(id).unwrap_or(Mode::Quick);
+            self.pass(&checkout, mode);
         }
     }
 

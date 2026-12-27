@@ -287,12 +287,7 @@ fn resume_in(
         task_json["closed"] = json!(true);
     }
     let mut entries = Vec::new();
-    for kind in ["pending", "question"] {
-        let part = if kind == "pending" {
-            Part::Pending
-        } else {
-            Part::Question
-        };
+    for (part, kind) in [(Part::Pending, "pending"), (Part::Question, "question")] {
         for body in strings(
             &tx,
             "SELECT body FROM handover_item WHERE handover_id = ?1 AND kind = ?2 ORDER BY position",
@@ -565,7 +560,7 @@ fn ranged(entry: &str) -> Option<(&str, u32, u32)> {
 }
 
 /// The digest and line count of an indexed file, read as it is now. None when the index does not
-/// hold the path, or the file cannot be read inside the checkout.
+/// hold the path or could not read it, or the file cannot be read inside the checkout.
 fn indexed(
     conn: &Connection,
     checkout: &Checkout,
@@ -573,7 +568,7 @@ fn indexed(
 ) -> rusqlite::Result<Option<(String, u32)>> {
     let listed: Option<String> = conn
         .query_row(
-            "SELECT digest FROM file WHERE checkout_id = ?1 AND path = ?2",
+            "SELECT digest FROM file WHERE checkout_id = ?1 AND path = ?2 AND digest <> ''",
             params![checkout.id, path],
             |row| row.get(0),
         )

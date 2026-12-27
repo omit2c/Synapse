@@ -389,17 +389,19 @@ async fn save(app: &AppState, principal: &str, body: Body) -> Response {
         Ok(request) => request,
         Err(refusal) => return reply(refusal),
     };
-    let checkout = match fresh(app, &request.path, request.workspace.as_deref()).await {
-        Ok(checkout) => checkout,
-        Err(refusal) => return reply(refusal),
-    };
-    reply(memory::save(
-        &app.registry,
-        &app.handles,
-        principal,
-        &checkout,
-        &request,
-    ))
+    let mut saved = query::reason(503, "the index is not ready, try again");
+    // A second try, for a pass that another client or the watcher started in between.
+    for _ in 0..2 {
+        let checkout = match fresh(app, &request.path, request.workspace.as_deref()).await {
+            Ok(checkout) => checkout,
+            Err(refusal) => return reply(refusal),
+        };
+        saved = memory::save(&app.registry, &app.handles, principal, &checkout, &request);
+        if saved.status != 503 {
+            break;
+        }
+    }
+    reply(saved)
 }
 
 async fn resume(app: &AppState, principal: &str, uri: &Uri) -> Response {
