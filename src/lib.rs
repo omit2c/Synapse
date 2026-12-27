@@ -1,3 +1,7 @@
+pub mod auth;
+pub mod registry;
+pub mod service;
+
 #[derive(Debug)]
 pub struct Scope {
     pub checkout: String,
