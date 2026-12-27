@@ -23,5 +23,5 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo +stable test --locked
+      - run: cargo +stable test --locked --no-fail-fast
       - run: $(command -v python3 || command -v python) ci/native-smoke.py target/debug/synapse${{ runner.os == 'Windows' && '.exe' || '' }}

@@ -89,6 +89,7 @@ impl Service {
         call(self.port, method, path, headers, body)
     }
 
+    #[cfg(unix)]
     fn wait_exit(&mut self) -> std::process::ExitStatus {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -417,7 +418,9 @@ fn resolve_reports_each_outcome() {
 
     assert_eq!(get("/api/resolve?path=relative/dir"), 400);
     assert_eq!(get("/api/resolve"), 400);
-    assert_eq!(get("/api/resolve?path=/no/such/place/at/all"), 404);
+    let gone = base.join("gone");
+    let gone = gone.to_str().unwrap();
+    assert_eq!(get(&format!("/api/resolve?path={gone}")), 404);
     assert_eq!(get(&format!("/api/resolve?path={sub}")), 200);
     for space in ["%20", "+"] {
         let encoded = spaced.to_str().unwrap().replace(' ', space);
