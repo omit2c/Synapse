@@ -1,25 +1,30 @@
 use std::fmt::Display;
 use std::fs::{self, OpenOptions, TryLockError};
 use std::path::Path;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Query, Request, State};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::Router;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 use crate::assets;
 use crate::auth;
 use crate::graph;
+use crate::memory;
 use crate::query::{self, Handles};
-use crate::registry::{RegisterError, Registry, ResolveError};
+use crate::registry::{Checkout, RegisterError, Registry, ResolveError};
+use crate::watch;
 
 const LOCK_FILE: &str = "service.lock";
 const INFO_FILE: &str = "service.json";
@@ -36,6 +41,8 @@ const CONTENT_POLICY: &str = "default-src 'self'; img-src 'self' data: blob:; ob
 const INTERNAL: &str = "internal error\n";
 const HANDLE_TTL: Duration = Duration::from_secs(60 * 60);
 const HANDLE_LIMIT: usize = 10_000;
+/// Save and resume wait this long for the indexer to bring the checkout up to date.
+const REFRESH_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Serialize, Deserialize)]
 struct ServiceInfo {
@@ -46,6 +53,7 @@ pub struct AppState {
     registry: Registry,
     port: u16,
     handles: Mutex<Handles>,
+    indexer: Sender<watch::Message>,
 }
 
 /// The port of a running service, or None. Trusted only while its lock is held.
@@ -98,12 +106,16 @@ pub fn run(state_dir: &Path, port: u16) -> Result<(), String> {
         Err(TryLockError::Error(error)) => return Err(error.to_string()),
     }
     auth::ensure_credential(state_dir).map_err(|error| error.to_string())?;
-    crate::watch::spawn(state_dir.to_path_buf());
+    let indexer = watch::spawn(state_dir.to_path_buf());
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    runtime.block_on(serve(registry, port))
+    runtime.block_on(serve(registry, port, indexer))
 }
 
-async fn serve(registry: Registry, port: u16) -> Result<(), String> {
+async fn serve(
+    registry: Registry,
+    port: u16,
+    indexer: Sender<watch::Message>,
+) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|error| format!("cannot listen on 127.0.0.1:{port}: {error}"))?;
@@ -123,6 +135,7 @@ async fn serve(registry: Registry, port: u16) -> Result<(), String> {
             registry,
             port: bound,
             handles: Mutex::new(Handles::new(HANDLE_TTL, HANDLE_LIMIT)),
+            indexer,
         }));
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -229,12 +242,18 @@ fn principal_of(kind: &str, token: &str) -> String {
 
 async fn route(app: &AppState, parts: &Parts, body: Body, principal: &str) -> Response {
     if parts.method == Method::GET && query::is_route(parts.uri.path()) {
-        let reply = query::answer(&app.registry, &app.handles, principal, &parts.uri);
-        return Response::builder()
-            .status(StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(reply.body))
-            .expect("valid response");
+        return reply(query::answer(
+            &app.registry,
+            &app.handles,
+            principal,
+            &parts.uri,
+        ));
+    }
+    if parts.method == Method::GET && parts.uri.path() == "/api/resume" {
+        return resume(app, principal, &parts.uri).await;
+    }
+    if parts.method == Method::POST && parts.uri.path() == "/api/save" {
+        return save(app, principal, body).await;
     }
     let Ok(Query(query)) = Query::<Params>::try_from_uri(&parts.uri) else {
         return reason(StatusCode::BAD_REQUEST, "invalid query string");
@@ -329,6 +348,76 @@ async fn register(app: &AppState, body: Body) -> Response {
         Err(RegisterError::Db(error)) => internal(error),
         Err(other) => reason(StatusCode::BAD_REQUEST, &other.to_string()),
     }
+}
+
+/// An answer from the query or handover code, as a JSON response.
+fn reply(answer: query::Reply) -> Response {
+    Response::builder()
+        .status(StatusCode::from_u16(answer.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(answer.body))
+        .expect("valid response")
+}
+
+/// The checkout of `path`, once the indexer has brought it up to date. The wait is bounded, so a
+/// busy indexer answers late rather than never.
+async fn fresh(
+    app: &AppState,
+    path: &str,
+    workspace: Option<&str>,
+) -> Result<Checkout, query::Reply> {
+    let checkout = app
+        .registry
+        .resolve(Path::new(path), workspace)
+        .map_err(query::resolve_error)?;
+    let (done, waiting) = oneshot::channel();
+    let request = watch::Message::Refresh {
+        checkout: checkout.id.clone(),
+        done,
+    };
+    if app.indexer.send(request).is_ok() {
+        let _ = timeout(REFRESH_WAIT, waiting).await;
+    }
+    Ok(checkout)
+}
+
+async fn save(app: &AppState, principal: &str, body: Body) -> Response {
+    let Ok(bytes) = to_bytes(body, BODY_LIMIT).await else {
+        return reply(query::reason(400, "request body is too large"));
+    };
+    let request = match memory::Save::parse(&bytes) {
+        Ok(request) => request,
+        Err(refusal) => return reply(refusal),
+    };
+    let checkout = match fresh(app, &request.path, request.workspace.as_deref()).await {
+        Ok(checkout) => checkout,
+        Err(refusal) => return reply(refusal),
+    };
+    reply(memory::save(
+        &app.registry,
+        &app.handles,
+        principal,
+        &checkout,
+        &request,
+    ))
+}
+
+async fn resume(app: &AppState, principal: &str, uri: &Uri) -> Response {
+    let request = match memory::Resume::parse(uri) {
+        Ok(request) => request,
+        Err(refusal) => return reply(refusal),
+    };
+    let checkout = match fresh(app, &request.path, request.workspace.as_deref()).await {
+        Ok(checkout) => checkout,
+        Err(refusal) => return reply(refusal),
+    };
+    reply(memory::resume(
+        &app.registry,
+        &app.handles,
+        principal,
+        &checkout,
+        &request,
+    ))
 }
 
 fn resolve(app: &AppState, query: Params) -> Response {

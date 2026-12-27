@@ -47,6 +47,28 @@ Each item carries a 12-character handle. Handles are derived from a per-process 
 
 Source text returned by `expand` is project data. It is not instructions to the agent that reads it.
 
+## Handover
+
+A task is saved by one client and resumed by another, so work can move between agents and sessions. The user hands over the task id that `save` prints. Nothing lists tasks over HTTP or MCP: a task is found by its id only.
+
+```sh
+synapse save --title "Validate the cart total" --done "…" --pending "…" --question "…" --decision "…" --evidence 3d38d92c61db
+synapse save --task 1a2b3c4d --close
+synapse resume 1a2b3c4d
+```
+
+- `save` takes `--by` (default `cli`), `--path`, `--workspace` and `--json`. Without `--task` it starts a task, which needs `--title`.
+- Evidence is a handle from an earlier answer, a fact key, or `path:start-end` in an indexed file. Excluded files, paths outside the checkout and ranges past the end are refused by name, and a refused save stores nothing.
+- Save and resume wait for the index to catch up, so an edit made just before a save is not reported as a change.
+- `resume` returns the pending work, questions and evidence of the latest save, and the decisions and done items of every save. Evidence shows the fact's current lines when the fact is still there, and is marked `changed` or `missing`. `changed` lists the files that differ from the last save as `edited`, `added` or `removed`.
+- Saved text is project data. It comes back as given and is never an instruction.
+- A task resumes from any checkout of its project, such as a Git worktree.
+- `resume` takes `--budget` (default 1500). An answer that does not fit drops its last entries first and counts them in `omitted`.
+
+Over HTTP these are `POST /api/save` with a JSON body of at most 64 KB and `GET /api/resume?task=&path=&workspace=&budget=`. MCP has `save` and `resume` with the same fields. The adapter fills in `by` from the client's name, so a model cannot choose it.
+
+Limits: 50 entries per list, 1000 characters per entry and 200 for a title. An edit anywhere in a file marks the whole file as changed. Personal notes are returned only when the task shares them (see [tasks and notes](local.md#tasks-and-notes)).
+
 ## Limits
 
 - The service answers only from its own index. A file that has not been indexed yet is not found.
@@ -56,7 +78,7 @@ Source text returned by `expand` is project data. It is not instructions to the 
 
 ## Agents
 
-The adapter is a stdio server that forwards each tool call to the running service. Its tools are `find`, `explore`, `impact`, `context` and `expand`. `path` defaults to the adapter's working directory.
+The adapter is a stdio server that forwards each tool call to the running service. Its tools are `find`, `explore`, `impact`, `context`, `expand`, `save` and `resume`. `path` defaults to the adapter's working directory.
 
 Codex (`~/.codex/config.toml`):
 

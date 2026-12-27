@@ -664,7 +664,10 @@ fn mcp_handshake_unknown_method_and_malformed_lines() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["find", "explore", "impact", "context", "expand"]);
+    assert_eq!(
+        names,
+        ["find", "explore", "impact", "context", "expand", "save", "resume"]
+    );
 
     let unknown = mcp.request(5, "resources/list", json!({}));
     assert_eq!(unknown["error"]["code"], -32601);

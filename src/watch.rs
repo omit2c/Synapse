@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use notify::event::{Flag, ModifyKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use tokio::sync::oneshot;
 
 use crate::analyzers;
 use crate::index::{self, reconcile, Analyzer, Mode};
@@ -17,8 +18,21 @@ const QUIET: Duration = Duration::from_millis(300);
 const MAX_WAIT: Duration = Duration::from_secs(2);
 const SWEEP: Duration = Duration::from_secs(300);
 
-/// Starts the indexer thread. It owns its own registry connection and never ends.
-pub fn spawn(state_dir: PathBuf) {
+/// What the indexer thread takes from its channel.
+pub enum Message {
+    /// A file system event from the watcher.
+    Event(notify::Result<Event>),
+    /// Brings one checkout up to date before an answer reads it. `done` is answered when the pass is over.
+    Refresh {
+        checkout: String,
+        done: oneshot::Sender<()>,
+    },
+}
+
+/// Starts the indexer thread and returns the channel that asks it for work. The thread never ends.
+pub fn spawn(state_dir: PathBuf) -> Sender<Message> {
+    let (sender, events) = mpsc::channel();
+    let watcher_sender = sender.clone();
     thread::spawn(move || {
         let registry = loop {
             match Registry::open(&state_dir) {
@@ -29,9 +43,8 @@ pub fn spawn(state_dir: PathBuf) {
                 }
             }
         };
-        let (sender, events) = mpsc::channel();
         let watcher = match notify::recommended_watcher(move |event| {
-            let _ = sender.send(event);
+            let _ = watcher_sender.send(Message::Event(event));
         }) {
             Ok(watcher) => Some(watcher),
             Err(error) => {
@@ -56,13 +69,14 @@ pub fn spawn(state_dir: PathBuf) {
         };
         indexer.run()
     });
+    sender
 }
 
 struct Indexer {
     registry: Registry,
     analyzers: Vec<Box<dyn Analyzer>>,
     watcher: Option<RecommendedWatcher>,
-    events: Receiver<notify::Result<Event>>,
+    events: Receiver<Message>,
     watched: HashSet<String>,
     known: BTreeMap<String, Checkout>,
     pending: BTreeMap<String, Mode>,
@@ -89,15 +103,36 @@ impl Indexer {
         }
     }
 
-    /// Waits briefly for one event, then drains the queue.
+    /// Waits briefly for one message, then drains the queue.
     fn receive(&mut self) {
         match self.events.recv_timeout(Duration::from_millis(100)) {
-            Ok(event) => self.record(event),
+            Ok(message) => self.take(message),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(100)),
         }
-        while let Ok(event) = self.events.try_recv() {
-            self.record(event);
+        while let Ok(message) = self.events.try_recv() {
+            self.take(message);
+        }
+    }
+
+    fn take(&mut self, message: Message) {
+        match message {
+            Message::Event(event) => self.record(event),
+            Message::Refresh { checkout, done } => {
+                self.refresh(&checkout);
+                let _ = done.send(());
+            }
+        }
+    }
+
+    /// Runs a Quick pass for one checkout, learning it first when it is new. The answer that waits
+    /// then reads the rows that pass wrote.
+    fn refresh(&mut self, id: &str) {
+        if !self.known.contains_key(id) {
+            self.tick();
+        }
+        if let Some(checkout) = self.known.get(id).cloned() {
+            self.pass(&checkout, Mode::Quick);
         }
     }
 
