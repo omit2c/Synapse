@@ -140,6 +140,20 @@ pub fn render(body: &str) -> String {
     if let Some(hint) = value.get("hint").and_then(Value::as_str) {
         out += &format!("hint: {hint}\n");
     }
+    for (name, word) in [("files", "used in"), ("mentions", "named in")] {
+        for row in array(&value, name) {
+            let lines: Vec<String> = array(row, "lines").iter().map(Value::to_string).collect();
+            let more = match row.get("more") {
+                Some(more) => format!(" and {more} more"),
+                None => String::new(),
+            };
+            out += &format!(
+                "{word} {}:{}{more}\n",
+                text_of(row, "path"),
+                lines.join(",")
+            );
+        }
+    }
     let mut depths: Vec<usize> = Vec::new();
     for item in array(&value, "items") {
         let depth = item
@@ -201,6 +215,11 @@ pub fn render(body: &str) -> String {
     }
     if let Some(omitted) = value.get("omitted") {
         let count = |name: &str| omitted.get(name).and_then(Value::as_u64).unwrap_or(0);
+        for name in ["files", "mentions"] {
+            if count(name) > 0 {
+                out += &format!("omitted: {} {name}\n", count(name));
+            }
+        }
         out += &format!(
             "omitted: {} items, {} unresolved, {} gaps, {} notes{}\n",
             count("items"),

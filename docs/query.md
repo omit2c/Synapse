@@ -7,13 +7,13 @@ Ask the index a question from HTTP, the command line or an agent. Every transpor
 ```sh
 synapse find TEXT          # facts whose name or path matches
 synapse explore TEXT       # what a fact reaches, following edges forward
-synapse impact TEXT        # what reaches a fact, following edges backward
+synapse impact TEXT        # every file that uses a fact, and with --depth what reaches it
 synapse context TEXT       # the facts a task described in words touches
 synapse expand HANDLE      # the source behind a handle from an earlier answer
 synapse mcp                # the MCP stdio adapter
 ```
 
-Flags: `--path` (absolute path inside the checkout, also a folder or file in it; default the current directory), `--workspace` (when the path is registered in several), `--budget` (1 to 20000), `--snapshot` (the snapshot the answer must come from, at least 16 characters), `--depth` (1 to 12, `explore` and `impact` only), `--json` (print the body as the service sent it). Without `--json` you get one line per item, indented by depth, then unresolved links, gaps, notes and one line for omissions.
+Flags: `--path` (absolute path inside the checkout, also a folder or file in it; default the current directory), `--workspace` (when the path is registered in several), `--budget` (1 to 20000), `--snapshot` (the snapshot the answer must come from, at least 16 characters), `--depth` (1 to 12, `explore` and `impact` only; `explore` goes 12 deep by default, `impact` 1), `--json` (print the body as the service sent it). Without `--json` you get one line per item, indented by depth, then unresolved links, gaps, notes and one line for omissions.
 
 Over HTTP the same questions are `GET /api/find`, `/api/explore`, `/api/impact`, `/api/context` and `/api/expand`, with the same parameters as query strings, authenticated as described in [API access](local.md#api-access).
 
@@ -27,6 +27,8 @@ Over HTTP the same questions are `GET /api/find`, `/api/explore`, `/api/impact`,
 - `from` is the index in `items` of the entry an item hangs on. `via` and `seen` name the edge and where it is written.
 - `unresolved` lists edges with no target, each once per item, where it is first seen; `gaps` lists places in an item's own lines the analyzer could not resolve, each once per answer; `notes` are the notes on an item, marked `stale` once its lines change.
 - `ambiguous` means the edge had several targets. Each is listed and none is followed further.
+- `impact` without a depth answers who uses the fact directly. `files` lists each file with the lines, also where the fact is used under the name another module exports it as. It stands before the details, so a small budget cuts those first. `mentions` lists other files that have the name in their text, where no link was found: a comment, a document, or code the analyzers do not follow. Files that define or use another fact of the same name are left out. The search takes at most two seconds, and `hint` says when it did not finish. It does not run for names no code would repeat, such as a module's.
+- With a depth of 2 or more `impact` follows the chain and lists no `files`.
 - `limited` means a cap stopped the walk: 50 edges per node or 500 nodes per query.
 - A subject is a key, a name or a handle. The end of a key works too, in the way source code writes it: `lib/auth.tsx#useUser`, `CheckoutForm#CheckoutForm`, or `zcl_order=>submit` in ABAP. Case does not count there.
 - When a name fits several facts, `path` chooses: a fact in that folder or file wins over those outside it. If several are left, the answer lists them as ambiguous items and nothing is walked. A module does not count when something in it has its name.

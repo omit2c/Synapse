@@ -11,6 +11,7 @@ pub mod memory;
 pub mod query;
 pub mod registry;
 pub mod service;
+mod uses;
 pub mod watch;
 
 #[derive(Debug)]

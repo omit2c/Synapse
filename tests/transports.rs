@@ -579,14 +579,18 @@ fn the_cli_prints_text_and_errors_that_say_what_to_do() {
         &["impact", "ts:api/client#client", "--path", root_text],
     );
     let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].starts_with("hint: "), "{text}");
+    assert!(lines.contains(&"used in orders/submitOrder.ts:5"), "{text}");
     assert!(
-        lines[0].starts_with("constant ts:api/client#client  api/client.ts:"),
+        lines
+            .iter()
+            .any(|line| line.starts_with("constant ts:api/client#client  api/client.ts:")),
         "{text}"
     );
     assert!(
         lines
             .iter()
-            .any(|line| line.starts_with("  ") && line.contains(" via calls  ")),
+            .any(|line| line.starts_with("  ") && line.contains(" via references  ")),
         "{text}"
     );
     assert!(lines.last().unwrap().starts_with("omitted: "), "{text}");
