@@ -442,12 +442,15 @@ fn impact_lists_every_file_that_uses_a_fact_and_where_only_its_name_stands() {
     assert!(hint.contains("set depth to 2"), "{hint}");
     assert!(answer.get("limited").is_none());
 
-    // A file that no analyzer reads.
+    // A file that no analyzer reads, and one too large to be searched.
     write(&fixture.root, "docs/notes.txt", "one\nask the client\n");
+    write(&fixture.root, "docs/large.txt", &"client\n".repeat(400_000));
     fixture.index();
     let answer = ok(&fixture, &handles, "impact", &asked);
     assert_eq!(places(&answer, "files"), files);
     assert_eq!(places(&answer, "mentions"), [place("docs/notes.txt", &[2])]);
+    let hint = answer["hint"].as_str().unwrap();
+    assert!(hint.contains("Only docs/large.txt could not"), "{hint}");
 
     // The files come before the details, and what a small budget cuts is counted.
     let small = ok(&fixture, &handles, "impact", &[asked[0], ("budget", "330")]);

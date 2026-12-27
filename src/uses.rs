@@ -147,20 +147,22 @@ pub(crate) fn search(
 }
 
 impl Search {
-    /// Where the name stands as a word, and whether every file was read.
-    pub(crate) fn run(&self, root: &Path) -> (Places, bool) {
+    /// Where the name stands as a word, and the files that were not searched: the ones that cannot
+    /// be read, such as one above the size limit, and the rest when the time is up.
+    pub(crate) fn run(&self, root: &Path) -> (Places, Vec<&str>) {
         let started = Instant::now();
         let mut places = Places::new();
-        let mut all = true;
+        let mut unread = Vec::new();
         for path in &self.files {
             if started.elapsed() > SEARCH_TIME {
-                return (places, false);
+                unread.push(path.as_str());
+                continue;
             }
             let bytes = match read_indexed_file(root, path) {
                 Ok(Some(bytes)) => bytes,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Ok(None) | Err(_) => {
-                    all = false;
+                    unread.push(path.as_str());
                     continue;
                 }
             };
@@ -169,7 +171,7 @@ impl Search {
                 places.insert(path.clone(), lines);
             }
         }
-        (places, all)
+        (places, unread)
     }
 }
 

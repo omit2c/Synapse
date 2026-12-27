@@ -611,13 +611,21 @@ fn gather(
             .map(|(path, lines)| Entry::place(Part::File, path, lines))
             .collect();
         if let Some(search) = search {
-            let (mentions, all) = search.run(&checkout.root);
-            let said = match (mentions.is_empty(), all) {
-                (_, false) => " Not every file could be searched for the name, so check with a text search.",
-                (true, true) => " No other file has the name in its text, except for other facts of that name, so no text search is needed.",
-                (false, true) => " `mentions` is every other file with the name in its text, where no link was found. No text search is needed.",
+            let (mentions, unread) = search.run(&checkout.root);
+            let mut said = if mentions.is_empty() {
+                " No other file has the name in its text, except for other facts of that name."
+            } else {
+                " `mentions` is every other file with the name in its text, where no link was found."
+            }
+            .to_string();
+            said += &match unread.as_slice() {
+                [] => " No text search is needed.".to_string(),
+                [path] => format!(" Only {path} could not be searched."),
+                [path, rest @ ..] => {
+                    format!(" Not searched: {path} and {} more files.", rest.len())
+                }
             };
-            hint = hint.map(|hint| hint + said);
+            hint = hint.map(|hint| hint + &said);
             rows.extend(
                 mentions
                     .iter()
