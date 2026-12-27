@@ -1,0 +1,763 @@
+// The page: the address holds the view, the outline and the map show the same data, and the detail
+// panel shows the selection. Everything the service returns is shown as text.
+
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import {
+  ApiError,
+  get,
+  register,
+  type Answer,
+  type Checkout,
+  type Gap,
+  type Group,
+  type MapBody,
+  type Node,
+  type Note,
+  type Source,
+  type Status,
+} from "./api";
+import { fileModel, fileOf, folderModel, parentOf, shortName, traceModel, type Model, type Trace } from "./layout";
+import { fileSections, folderSections, Outline, pickerSections, reachLines, traceSections, type Row, type Section } from "./Outline";
+import { DetailPanel, type Block, type Detail } from "./Source";
+
+const MapView = lazy(() => import("./Map"));
+
+const RELOADED = "The code changed. This view was reloaded.";
+
+type View = { c: string | null; in: string; at: string | null; trace: string | null };
+
+function readView(): View {
+  const params = new URLSearchParams(location.hash.slice(1));
+  return {
+    c: params.get("c") || null,
+    in: params.get("in") ?? "",
+    at: params.get("at") || null,
+    trace: params.get("trace") || null,
+  };
+}
+
+function hashOf(view: Partial<View>): string {
+  const params = new URLSearchParams();
+  if (view.c) params.set("c", view.c);
+  if (view.in) params.set("in", view.in);
+  if (view.at) params.set("at", view.at);
+  if (view.trace) params.set("trace", view.trace);
+  const text = params.toString();
+  return text ? `#${text}` : "";
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function blockOf(source: Source): Block {
+  const match = /:(\d+)(?:-\d+)?$/.exec(source.at);
+  const text = source.source.endsWith("\n") ? source.source.slice(0, -1) : source.source;
+  return { start: match ? Number(match[1]) : 1, lines: text.split("\n") };
+}
+
+function nameOf(root: string): string {
+  return root.split(/[\\/]/).filter(Boolean).pop() ?? root;
+}
+
+type Place = { kind: "folder" | "file" | "outside"; group?: Group };
+
+type Content = {
+  model: Model | null;
+  sections: Section[];
+  facts: Map<string, { node: Node; reach: string[] }>;
+  places: Map<string, Place>;
+  tracing: boolean;
+};
+
+type TraceData = { key: string; explore: Answer; impact: Answer };
+
+function emptyTrace(message: string): Content {
+  return {
+    model: null,
+    sections: [{ heading: "Trace", rows: [], text: [message] }],
+    facts: new Map(),
+    places: new Map(),
+    tracing: true,
+  };
+}
+
+/** What the outline and the map show for the view. Null while its data is still on the way. */
+function contentOf(view: View, body: MapBody | null, traces: TraceData | null): Content | null {
+  const key = view.trace ? `${view.c}|trace|${view.trace}` : `${view.c}|in|${view.in}`;
+  if (view.trace) {
+    if (!traces) return null;
+    const { explore, impact } = traces;
+    if (explore.items.length === 0) return emptyTrace("No fact has this name or key.");
+    if (explore.items.every((item) => item.ambiguous && item.from === undefined)) {
+      return {
+        model: null,
+        sections: pickerSections(explore.items),
+        facts: new Map(explore.items.map((node) => [node.key, { node, reach: reachLines(node) }])),
+        places: new Map(),
+        tracing: true,
+      };
+    }
+    const trace: Trace = traceModel(explore, impact, key);
+    const facts = new Map<string, { node: Node; reach: string[] }>();
+    for (const row of trace.rows) {
+      if (row.item) facts.set(row.key, { node: row.item, reach: reachLines(row.item) });
+    }
+    return { model: trace.model, sections: traceSections(trace, explore, impact), facts, places: new Map(), tracing: true };
+  }
+  if (!body) return null;
+  if (body.items) {
+    return {
+      model: fileModel(body, key),
+      sections: fileSections(body),
+      facts: new Map(body.items.map((node) => [node.key, { node, reach: [] }])),
+      places: new Map<string, Place>(body.outside.map((id): [string, Place] => [id, { kind: "outside" }])),
+      tracing: false,
+    };
+  }
+  const groups = body.groups ?? [];
+  return {
+    model: folderModel(body, key),
+    sections: folderSections(body),
+    facts: new Map(),
+    places: new Map<string, Place>([
+      ...groups.map((group): [string, Place] => [group.id, { kind: group.kind, group }]),
+      ...body.outside.map((id): [string, Place] => [id, { kind: "outside" }]),
+    ]),
+    tracing: false,
+  };
+}
+
+export function App() {
+  const [view, setView] = useState<View>(readView);
+  const viewRef = useRef(view);
+  const [status, setStatus] = useState<Status | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [failedOpen, setFailedOpen] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [fitSignal, setFitSignal] = useState(0);
+  const [focus, setFocus] = useState<{ key: string | null; tick: number }>({ key: null, tick: 0 });
+  const [reloads, setReloads] = useState(0);
+  const reloading = useRef(false);
+  const climbing = useRef(false);
+  const pollNow = useRef<() => void>(() => undefined);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  const navigate = useCallback((patch: Partial<View>, replace = false) => {
+    const previous = viewRef.current;
+    const next: View = { ...previous, ...patch };
+    const moved = next.c !== previous.c || next.in !== previous.in || next.trace !== previous.trace;
+    const url = `${location.pathname}${location.search}${hashOf(next)}`;
+    if (replace || !moved) history.replaceState(null, "", url);
+    else history.pushState(null, "", url);
+    viewRef.current = next;
+    setView(next);
+    setNotice("");
+    setFailedOpen(false);
+  }, []);
+
+  const focusOn = useCallback((key: string | null) => setFocus((previous) => ({ key, tick: previous.tick + 1 })), []);
+
+  const reload = useCallback(() => {
+    if (reloading.current) return;
+    reloading.current = true;
+    setReloads((count) => count + 1);
+    setNotice(RELOADED);
+  }, []);
+
+  useEffect(() => {
+    const onPop = () => {
+      const next = readView();
+      viewRef.current = next;
+      setView(next);
+      setFailedOpen(false);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  // Status: every second while something indexes, every five seconds otherwise, never while hidden.
+  useEffect(() => {
+    let alive = true;
+    let timer = 0;
+    const schedule = (ms: number) => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(tick, ms);
+    };
+    const tick = async () => {
+      if (document.hidden) return;
+      try {
+        const next = await get<Status>("status", {});
+        if (!alive) return;
+        setStatus(next);
+        setProblem(null);
+        const indexing = next.checkouts.some((checkout) => checkout.index?.state === "indexing");
+        schedule(indexing ? 1000 : 5000);
+      } catch (error) {
+        if (!alive) return;
+        const signedOut = error instanceof ApiError && error.status === 401;
+        setProblem(signedOut ? "signed-out" : errorText(error));
+        schedule(5000);
+      }
+    };
+    pollNow.current = () => {
+      window.clearTimeout(timer);
+      void tick();
+    };
+    const onVisible = () => {
+      if (!document.hidden) pollNow.current();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    void tick();
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, []);
+
+  const checkouts = useMemo(() => status?.checkouts ?? [], [status]);
+  const current: Checkout | undefined = checkouts.find((checkout) => checkout.id === view.c) ?? checkouts[0];
+  const root = current?.root ?? "";
+  const workspace = current?.workspace ?? "";
+  const snapshot = current?.index?.snapshot ?? "";
+
+  useEffect(() => {
+    if (current && view.c !== current.id) navigate({ c: current.id }, true);
+  }, [current, view.c, navigate]);
+
+  useEffect(() => {
+    document.title = view.in ? `${view.in} · Synapse` : "Synapse";
+  }, [view.in]);
+
+  const mapKey = current && !view.trace ? JSON.stringify([current.id, root, workspace, view.in, snapshot, reloads]) : null;
+  const [mapData, setMapData] = useState<{ key: string; body: MapBody } | null>(null);
+  const [mapError, setMapError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!current || mapKey === null) return;
+    const controller = new AbortController();
+    const within = view.in;
+    get<MapBody>("map", { path: root, workspace, within }, controller.signal)
+      .then((body) => {
+        if (controller.signal.aborted) return;
+        reloading.current = false;
+        setMapError(null);
+        setMapData({ key: mapKey, body });
+        if (body.within !== within) {
+          // A folder that holds one folder is shown as the folder inside it. Going up keeps climbing.
+          const climb = climbing.current && within !== "" && body.within.startsWith(`${within}/`);
+          navigate({ in: climb ? parentOf(within) : body.within }, true);
+        } else {
+          climbing.current = false;
+        }
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && error.status === 404 && within !== "") {
+          navigate({ in: "", at: null }, true);
+        } else if (error instanceof ApiError && (error.status === 409 || error.status === 410)) {
+          if (reloading.current) setMapError(errorText(error));
+          else reload();
+        } else {
+          setMapError(errorText(error));
+        }
+      });
+    return () => controller.abort();
+    // The key holds every input of the request.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mapKey]);
+
+  const traceKey = current && view.trace ? JSON.stringify([current.id, root, workspace, view.trace, snapshot, reloads]) : null;
+  const [traceData, setTraceData] = useState<TraceData | null>(null);
+  const [traceError, setTraceError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!current || traceKey === null || !view.trace) return;
+    const controller = new AbortController();
+    // Depth 8 is the shortest that reaches the SAP table in the shipping fixture; the guide's 3 stops above it.
+    const args = { path: root, workspace, q: view.trace, budget: 6000, depth: 8 };
+    Promise.all([
+      get<Answer>("explore", args, controller.signal),
+      get<Answer>("impact", args, controller.signal),
+    ])
+      .then(([explore, impact]) => {
+        if (controller.signal.aborted) return;
+        reloading.current = false;
+        setTraceError(null);
+        setTraceData({ key: traceKey, explore, impact });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && (error.status === 409 || error.status === 410)) {
+          if (reloading.current) setTraceError(errorText(error));
+          else reload();
+        } else {
+          setTraceError(errorText(error));
+        }
+      });
+    return () => controller.abort();
+    // The key holds every input of the request.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [traceKey]);
+
+  const content = useMemo(
+    () => contentOf(view, mapData?.body ?? null, traceData),
+    [view, mapData, traceData],
+  );
+
+  const selectedFact = view.at ? content?.facts.get(view.at) ?? null : null;
+  const handle = selectedFact?.node.handle ?? null;
+  const [source, setSource] = useState<{ handle: string; blocks: Block[]; more: string | null; error: string | null } | null>(null);
+
+  useEffect(() => {
+    if (!handle) return;
+    const controller = new AbortController();
+    get<Source>("expand", { handle, budget: 2000 }, controller.signal)
+      .then((found) => {
+        if (controller.signal.aborted) return;
+        reloading.current = false;
+        setSource({ handle, blocks: [blockOf(found)], more: found.next ?? null, error: null });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && (error.status === 409 || error.status === 410)) reload();
+        else setSource({ handle, blocks: [], more: null, error: errorText(error) });
+      });
+    return () => controller.abort();
+  }, [handle, reload]);
+
+  const showMore = async () => {
+    if (!source?.more) return;
+    try {
+      const found = await get<Source>("expand", { handle: source.more, budget: 2000 });
+      setSource((previous) => (previous ? { ...previous, blocks: [...previous.blocks, blockOf(found)], more: found.next ?? null } : previous));
+    } catch (error) {
+      setSource((previous) => (previous ? { ...previous, error: errorText(error) } : previous));
+    }
+  };
+
+  // Notes and gaps of the selected fact come from a shallow explore of it.
+  const factKey = selectedFact ? view.at : null;
+  const [facts, setFacts] = useState<{ key: string; notes: Note[]; gaps: Gap[] } | null>(null);
+
+  useEffect(() => {
+    if (!factKey || !root) return;
+    const controller = new AbortController();
+    get<Answer>("explore", { path: root, workspace, q: factKey, budget: 2000, depth: 1 }, controller.signal)
+      .then((answer) => {
+        if (controller.signal.aborted) return;
+        setFacts({
+          key: factKey,
+          notes: (answer.notes ?? []).filter((note) => note.from === 0),
+          gaps: (answer.gaps ?? []).filter((gap) => gap.from === 0),
+        });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && (error.status === 409 || error.status === 410)) reload();
+      });
+    return () => controller.abort();
+  }, [factKey, root, workspace, snapshot, reloads, reload]);
+
+  const detail: Detail | null = useMemo(() => {
+    if (failedOpen && current?.index) {
+      return { type: "failed", errors: current.index.errors, failed: current.index.failed };
+    }
+    if (!view.at || !content) return null;
+    const fact = content.facts.get(view.at);
+    if (fact) {
+      const blocks = source && source.handle === fact.node.handle ? source : null;
+      const info = facts && facts.key === view.at ? facts : null;
+      return {
+        type: "fact",
+        key: view.at,
+        node: fact.node,
+        reach: fact.reach,
+        blocks: blocks ? blocks.blocks : null,
+        sourceError: blocks?.error ?? null,
+        more: Boolean(blocks?.more),
+        notes: info?.notes ?? [],
+        gaps: info?.gaps ?? [],
+        tracing: content.tracing,
+      };
+    }
+    const place = content.places.get(view.at);
+    if (place) return { type: "place", id: view.at, kind: place.kind, group: place.group };
+    return null;
+  }, [failedOpen, current, view.at, content, source, facts]);
+
+  const closeDetail = useCallback(() => {
+    const previous = viewRef.current;
+    if (!previous.at && !failedOpen) return;
+    navigate({ at: null }, true);
+    if (previous.at) focusOn(previous.at);
+  }, [failedOpen, navigate, focusOn]);
+
+  useEffect(() => {
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+      if (event.key === "/") {
+        event.preventDefault();
+        searchRef.current?.focus();
+      } else if (event.key === "f") {
+        setFitSignal((count) => count + 1);
+      } else if (event.key === "Escape") {
+        closeDetail();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [closeDetail]);
+
+  const onSelectRow = (row: Row) => navigate({ at: row.key }, true);
+
+  const onOpenRow = (row: Row) => {
+    if (row.kind === "fact") {
+      navigate({ trace: row.key, at: row.key });
+      focusOn(row.key);
+    } else {
+      climbing.current = false;
+      navigate({ in: row.key, at: null });
+      focusOn(null);
+    }
+  };
+
+  const onBack = () => {
+    const previous = viewRef.current;
+    if (previous.trace) {
+      navigate({ trace: null, at: previous.trace });
+      focusOn(previous.trace);
+      return;
+    }
+    if (previous.in === "") return;
+    climbing.current = true;
+    navigate({ in: parentOf(previous.in), at: null });
+    focusOn(previous.in);
+  };
+
+  const onPick = (id: string, double: boolean) => {
+    if (!content) return;
+    if (content.places.has(id)) {
+      const place = content.places.get(id);
+      if (place?.kind === "outside" || double) {
+        climbing.current = false;
+        navigate({ in: id, at: null });
+      } else {
+        navigate({ at: id }, true);
+      }
+      return;
+    }
+    if (content.facts.has(id)) {
+      if (double) navigate({ trace: id, at: id });
+      else navigate({ at: id }, true);
+    }
+  };
+
+  // Search
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState<Node[]>([]);
+  const [active, setActive] = useState(0);
+
+  useEffect(() => {
+    const text = query.trim();
+    if (!current || text === "") {
+      setHits([]);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      get<Answer>("find", { path: root, workspace, q: text, budget: 2000 }, controller.signal)
+        .then((answer) => {
+          if (controller.signal.aborted) return;
+          setHits(answer.items);
+          setActive(0);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setHits([]);
+        });
+    }, 200);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+    // The checkout and snapshot are part of the question.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query, root, workspace, snapshot]);
+
+  const choose = (hit: Node) => {
+    setQuery("");
+    setHits([]);
+    const file = fileOf(hit.at);
+    if (hit.kind === "file") {
+      climbing.current = false;
+      navigate({ in: file, at: null });
+      focusOn(null);
+    } else {
+      navigate({ in: file, at: hit.key });
+      focusOn(hit.key);
+    }
+  };
+
+  const onSearchKey = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setActive((index) => Math.min(index + 1, hits.length - 1));
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setActive((index) => Math.max(index - 1, 0));
+    } else if (event.key === "Enter" && hits[active]) {
+      event.preventDefault();
+      choose(hits[active]);
+    } else if (event.key === "Escape") {
+      setQuery("");
+      setHits([]);
+    }
+  };
+
+  const failedCount = current?.index?.failed ?? 0;
+  const crumbParts = view.in ? view.in.split("/") : [];
+  const crumbs = [
+    { label: current ? nameOf(current.root) : "", path: "" },
+    ...crumbParts.map((part, index) => ({ label: part, path: crumbParts.slice(0, index + 1).join("/") })),
+  ];
+  const pointerHint = "Drag to orbit · scroll to zoom · click selects · double click enters";
+
+  const registered = (checkout: Checkout) => {
+    setAdding(false);
+    setStatus((previous) => (previous ? { ...previous, checkouts: [...previous.checkouts.filter((c) => c.id !== checkout.id), { ...checkout, index: null }] } : previous));
+    navigate({ c: checkout.id, in: "", at: null, trace: null });
+    pollNow.current();
+  };
+
+  const signedOut = problem === "signed-out";
+  const showRegister = !signedOut && status !== null && (checkouts.length === 0 || adding);
+
+  return (
+    <div className="app">
+      <header className="top">
+        <span className="brand">Synapse</span>
+        {current && !signedOut && (
+          <div className="search">
+            <input
+              ref={searchRef}
+              type="search"
+              role="combobox"
+              aria-label="Find a fact or path"
+              aria-autocomplete="list"
+              aria-expanded={hits.length > 0}
+              aria-controls="results"
+              aria-activedescendant={hits.length > 0 ? `result-${active}` : undefined}
+              placeholder="Find a fact or path"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={onSearchKey}
+            />
+            {hits.length > 0 && (
+              <ul className="results" role="listbox" id="results" aria-label="Search results">
+                {hits.map((hit, index) => (
+                  <li
+                    key={hit.key}
+                    id={`result-${index}`}
+                    role="option"
+                    aria-selected={index === active}
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                      choose(hit);
+                    }}
+                  >
+                    <span className="title">{shortName(hit.key)}</span>
+                    <span className="meta">
+                      {hit.kind} · {hit.at}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+        {checkouts.length > 1 && current && (
+          <select
+            aria-label="Checkout"
+            value={current.id}
+            onChange={(event) => navigate({ c: event.target.value, in: "", at: null, trace: null })}
+          >
+            {checkouts.map((checkout) => (
+              <option key={checkout.id} value={checkout.id}>
+                {nameOf(checkout.root)} · {checkout.workspace}
+              </option>
+            ))}
+          </select>
+        )}
+        {failedCount > 0 && (
+          <button type="button" className="warn" onClick={() => setFailedOpen(true)}>
+            {failedCount} {failedCount === 1 ? "file" : "files"} failed
+          </button>
+        )}
+        {!signedOut && (
+          <button type="button" onClick={() => setAdding(true)}>
+            Add folder
+          </button>
+        )}
+      </header>
+      {current?.index?.state === "indexing" && (
+        <div className="banner">
+          <span>
+            Indexing {current.index.done} of {current.index.total} files
+          </span>
+          <progress value={current.index.done} max={Math.max(current.index.total, 1)} />
+        </div>
+      )}
+      {current?.index?.state === "failed" && <p className="banner error">Indexing failed: {current.index.error}</p>}
+      {current && !current.index && !signedOut && <p className="banner muted">Waiting for the first index pass.</p>}
+      {problem && !signedOut && <p className="banner error">{problem}</p>}
+
+      {signedOut && (
+        <main className="center">
+          <p>Signed out. Run <code>synapse login</code> and open the link it prints.</p>
+        </main>
+      )}
+      {!signedOut && status === null && !problem && <main className="center"><p className="muted">Loading.</p></main>}
+      {showRegister && (
+        <main className="center">
+          {checkouts.length === 0 && <p className="muted">No folder is registered yet.</p>}
+          <Register onDone={registered} onCancel={checkouts.length > 0 ? () => setAdding(false) : undefined} />
+        </main>
+      )}
+      {!signedOut && status !== null && !showRegister && current && (
+        <div className={detail ? "stage open" : "stage"}>
+          <div className="outline-pane">
+            <nav aria-label="Breadcrumb">
+              <ol className="crumbs">
+                {crumbs.map((crumb, index) => {
+                  const last = index === crumbs.length - 1 && !view.at;
+                  return (
+                    <li key={`${index}-${crumb.path}`}>
+                      <a
+                        href={hashOf({ c: view.c, in: crumb.path, at: null, trace: null })}
+                        aria-current={last ? "page" : undefined}
+                        onClick={(event) => {
+                          event.preventDefault();
+                          climbing.current = false;
+                          navigate({ in: crumb.path, at: null, trace: null });
+                        }}
+                      >
+                        {crumb.label}
+                      </a>
+                    </li>
+                  );
+                })}
+                {view.at && content?.facts.has(view.at) && (
+                  <li>
+                    <a href={hashOf(view)} aria-current="page" onClick={(event) => event.preventDefault()}>
+                      {shortName(view.at)}
+                    </a>
+                  </li>
+                )}
+              </ol>
+            </nav>
+            {notice && <p className="notice" role="status">{notice}</p>}
+            {(mapError || traceError) && <p className="error" role="alert">{traceError ?? mapError}</p>}
+            {!content && !mapError && !traceError && <p className="muted">Loading the map.</p>}
+            {content && (
+              <Outline
+                sections={content.sections}
+                selected={view.at}
+                focus={focus}
+                onSelect={onSelectRow}
+                onOpen={onOpenRow}
+                onBack={onBack}
+              />
+            )}
+          </div>
+          <div className="map-pane">
+            <Suspense fallback={<p className="map-note">Loading the map.</p>}>
+              <MapView model={content?.model ?? null} selected={view.at} fitSignal={fitSignal} onPick={onPick} />
+            </Suspense>
+            <p className="map-help">{pointerHint}</p>
+          </div>
+          {detail && (
+            <aside className="detail" aria-label="Details">
+              <DetailPanel
+                detail={detail}
+                onClose={closeDetail}
+                onOpen={() => {
+                  if (detail.type === "place") {
+                    climbing.current = false;
+                    navigate({ in: detail.id, at: null });
+                    focusOn(null);
+                  }
+                }}
+                onTrace={(key) => navigate({ trace: key, at: key })}
+                onOpenFile={(file, key) => navigate({ in: file, trace: null, at: key })}
+                onMore={() => void showMore()}
+              />
+            </aside>
+          )}
+        </div>
+      )}
+      <p className="sr-only" role="status">
+        {hits.length > 0 ? `${hits.length} results` : ""}
+      </p>
+    </div>
+  );
+}
+
+function Register({ onDone, onCancel }: { onDone(checkout: Checkout): void; onCancel?(): void }) {
+  const [root, setRoot] = useState("");
+  const [workspace, setWorkspace] = useState("main");
+  const [error, setError] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setSending(true);
+    setError(null);
+    try {
+      onDone(await register(root.trim(), workspace.trim() || "main"));
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <section className="register">
+      <h2>Add a folder</h2>
+      <p className="muted">Synapse indexes a folder on this computer. It does not run the project.</p>
+      <form onSubmit={submit}>
+        <label>
+          Folder
+          <input
+            value={root}
+            onChange={(event) => setRoot(event.target.value)}
+            placeholder="/path/to/project"
+            autoComplete="off"
+            spellCheck={false}
+            required
+            autoFocus
+          />
+        </label>
+        <label>
+          Workspace
+          <input value={workspace} onChange={(event) => setWorkspace(event.target.value)} autoComplete="off" spellCheck={false} />
+        </label>
+        {error && <p className="error" role="alert">{error}</p>}
+        <div className="actions">
+          <button type="submit" className="primary" disabled={sending}>
+            Register
+          </button>
+          {onCancel && (
+            <button type="button" onClick={onCancel}>
+              Cancel
+            </button>
+          )}
+        </div>
+      </form>
+    </section>
+  );
+}
