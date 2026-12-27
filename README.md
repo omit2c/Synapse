@@ -7,9 +7,9 @@
 
 Synapse is a local-first code navigation project for developers and coding agents. The goal is to index a codebase once, then answer questions like this with a short path through the relevant functions, contracts and tests. A new session should be able to pick up that path and check whether the code has changed.
 
-![Design study of a checkout flow. The order service connects to payment, order storage and a receipt worker.](docs/assets/neural.png)
+![The explorer traces a checkout form in a made-up shop. The line from the form over submitOrder to the post function is lit, and its source is shown on the right.](docs/assets/explorer.png)
 
-*Explorer design study using fictional data. The interactive explorer is planned.*
+*[The explorer](docs/explorer.md) on the made-up shop in `fixtures/shop`.*
 
 ## What works today
 
