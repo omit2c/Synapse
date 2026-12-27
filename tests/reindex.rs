@@ -74,6 +74,14 @@ impl Analyzer for Toy {
                     end_line: line_no,
                 };
                 out.edges.extend([edge.clone(), edge]);
+            } else if let Some(module) = line.strip_prefix("forward ") {
+                out.edges.push(Edge {
+                    source_key: path.trim_end_matches(".toy").into(),
+                    kind: "forwards".into(),
+                    target_key: module.into(),
+                    start_line: line_no,
+                    end_line: line_no,
+                });
             } else if line == "boom" {
                 return Err("toy analyzer rejected the file".into());
             } else if line == "panic" {
@@ -411,21 +419,26 @@ fn edge_follows_a_removed_definition_and_returns() {
     full(&registry, &checkout, &analyzers);
     let links = registry.edges_from(&checkout.id, "a.toy").unwrap();
     assert_eq!(links.len(), 1);
-    assert!(links[0].resolved);
+    assert_eq!(links[0].targets, ["helper"]);
     assert_eq!(links[0].edge.target_key, "helper");
 
     write(&root.join("b.toy"), "def other\n");
     full(&registry, &checkout, &analyzers);
-    assert!(!registry.edges_from(&checkout.id, "a.toy").unwrap()[0].resolved);
+    assert!(registry.edges_from(&checkout.id, "a.toy").unwrap()[0]
+        .targets
+        .is_empty());
     assert!(registry
         .edges_to(&checkout.id, "helper")
         .unwrap()
         .iter()
-        .all(|l| !l.resolved));
+        .all(|l| l.targets.is_empty()));
 
     write(&root.join("b.toy"), "def helper\n");
     full(&registry, &checkout, &analyzers);
-    assert!(registry.edges_from(&checkout.id, "a.toy").unwrap()[0].resolved);
+    assert_eq!(
+        registry.edges_from(&checkout.id, "a.toy").unwrap()[0].targets,
+        ["helper"]
+    );
     let back = registry.edges_to(&checkout.id, "helper").unwrap();
     assert_eq!(back.len(), 1);
     assert_eq!(back[0].path, "a.toy");
@@ -628,4 +641,98 @@ fn version_one_database_migrates_and_keeps_registrations() {
         &toy(&Arc::new(AtomicUsize::new(0)), "toy-1"),
     );
     assert_eq!(names(&registry, &checkout, "migrated").len(), 1);
+}
+
+#[test]
+fn names_resolve_through_forwarding_modules_both_ways() {
+    let (base, registry, checkout) = setup("forwards");
+    let root = base.join("shop");
+    let analyzers = toy(&Arc::new(AtomicUsize::new(0)), "toy-1");
+    write(&root.join("form.toy"), "call index#submit\n");
+    // A cycle, a chain and a module that defines the name itself.
+    write(&root.join("index.toy"), "forward api\nforward index\n");
+    write(&root.join("api.toy"), "forward orders\nforward index\n");
+    write(&root.join("orders.toy"), "def orders#submit\n");
+    write(
+        &root.join("other.toy"),
+        "forward orders\ndef other#submit\n",
+    );
+    write(&root.join("else.toy"), "call other#submit\n");
+    full(&registry, &checkout, &analyzers);
+    let from = |key: &str| registry.edges_from(&checkout.id, key).unwrap();
+    assert_eq!(from("form.toy")[0].targets, ["orders#submit"]);
+    assert_eq!(from("else.toy")[0].targets, ["other#submit"]);
+    let callers = |key: &str| -> Vec<String> {
+        registry
+            .edges_to(&checkout.id, key)
+            .unwrap()
+            .into_iter()
+            .map(|link| link.path)
+            .collect()
+    };
+    assert_eq!(callers("orders#submit"), ["form.toy"]);
+    assert_eq!(callers("other#submit"), ["else.toy"]);
+
+    // Two forwarded definitions are ambiguous, and neither is chosen.
+    write(&root.join("copy.toy"), "def copy#submit\n");
+    write(&root.join("index.toy"), "forward api\nforward copy\n");
+    full(&registry, &checkout, &analyzers);
+    assert_eq!(
+        from("form.toy")[0].targets,
+        ["copy#submit", "orders#submit"]
+    );
+}
+
+/// Prefixes every definition with the content of `toy.conf`.
+struct Configured(String);
+
+impl Analyzer for Configured {
+    fn stamp(&self) -> String {
+        format!("configured/{}", self.0)
+    }
+
+    fn accepts(&self, path: &str) -> bool {
+        path.ends_with(".toy")
+    }
+
+    fn analyze(&self, _path: &str, source: &[u8]) -> Result<Analysis, String> {
+        let name = format!("{}{}", self.0, String::from_utf8_lossy(source).trim());
+        Ok(Analysis {
+            facts: vec![Fact {
+                key: name.clone(),
+                kind: "def".into(),
+                name,
+                start_line: 1,
+                end_line: 1,
+            }],
+            ..Analysis::default()
+        })
+    }
+
+    fn configures(&self, path: &str) -> bool {
+        path == "toy.conf"
+    }
+
+    fn configure(&self, files: &[(String, Vec<u8>)]) -> Option<Box<dyn Analyzer>> {
+        let (_, source) = files.first()?;
+        let prefix = String::from_utf8_lossy(source).trim().to_string();
+        Some(Box::new(Configured(prefix)))
+    }
+}
+
+#[test]
+fn changed_configuration_reanalyzes_the_files_it_governs() {
+    let (base, registry, checkout) = setup("configured");
+    let root = base.join("shop");
+    let analyzers: Vec<Box<dyn Analyzer>> = vec![Box::new(Configured(String::new()))];
+    write(&root.join("a.toy"), "submit\n");
+    full(&registry, &checkout, &analyzers);
+    assert_eq!(names(&registry, &checkout, "submit").len(), 1);
+    write(&root.join("toy.conf"), "shop-\n");
+    quick(&registry, &checkout, &analyzers);
+    assert!(names(&registry, &checkout, "submit").is_empty());
+    assert_eq!(names(&registry, &checkout, "shop-submit").len(), 1);
+    fs::remove_file(root.join("toy.conf")).unwrap();
+    quick(&registry, &checkout, &analyzers);
+    assert_eq!(names(&registry, &checkout, "submit").len(), 1);
 }

@@ -17,7 +17,7 @@ const SNIFF_BYTES: u64 = 8000;
 // Mtimes this close to now may still change within the same tick, so they are not trusted.
 const TRUSTED_MTIME_NANOS: i64 = 2_000_000_000;
 
-// ponytail: the analyzer contract is the only extension point. WP04 and WP05 add the first analyzers.
+/// Reads one language. See [`crate::analyzers`] for how keys join files.
 pub trait Analyzer: Send + Sync {
     /// Name, version and configuration. Any change reanalyzes the files this analyzer accepts.
     fn stamp(&self) -> String;
@@ -25,6 +25,15 @@ pub trait Analyzer: Send + Sync {
     fn accepts(&self, path: &str) -> bool;
     /// Facts, edges and gaps for one file. Keys are unique per file and start line; the indexer adds the file fact with the path as key.
     fn analyze(&self, path: &str, source: &[u8]) -> Result<Analysis, String>;
+    /// True for a project file that changes how this analyzer reads others, such as `tsconfig.json`.
+    fn configures(&self, _path: &str) -> bool {
+        false
+    }
+    /// The analyzer to use in a checkout with these configuration files, sorted by path. Its stamp
+    /// must cover everything it took from them, so that a changed setting reanalyzes.
+    fn configure(&self, _files: &[(String, Vec<u8>)]) -> Option<Box<dyn Analyzer>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,12 +139,22 @@ pub fn reconcile(
         params![checkout.id, candidates.len() as i64],
     )?;
 
+    let configured: Vec<_> = analyzers
+        .iter()
+        .map(|analyzer| analyzer.configure(&configuration(checkout, &candidates, &**analyzer)))
+        .collect();
+    let analyzers: Vec<&dyn Analyzer> = analyzers
+        .iter()
+        .zip(&configured)
+        .map(|(general, own)| own.as_deref().unwrap_or(&**general))
+        .collect();
+
     let mut failure = errors.into_iter().next();
     let mut failed = 0;
     let mut keep = HashSet::new();
     for (index, candidate) in candidates.iter().enumerate() {
         let done = index as i64 + 1;
-        let message = match process(&mut conn, checkout, analyzers, mode, candidate, done) {
+        let message = match process(&mut conn, checkout, &analyzers, mode, candidate, done) {
             Ok(Step::Excluded) => continue,
             Ok(Step::Kept {
                 failed: file_failed,
@@ -374,10 +393,28 @@ fn is_linked_worktree(dir: &Path) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("worktrees"))
 }
 
+/// The files that configure `analyzer`. One that cannot be read reports its error as a file.
+fn configuration(
+    checkout: &Checkout,
+    candidates: &[Candidate],
+    analyzer: &dyn Analyzer,
+) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = candidates
+        .iter()
+        .filter(|candidate| analyzer.configures(&candidate.rel))
+        .filter_map(|candidate| {
+            let bytes = read_source(&checkout.root, &candidate.full).ok()??;
+            (bytes.len() as u64 <= SIZE_LIMIT).then(|| (candidate.rel.clone(), bytes))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
 fn process(
     conn: &mut Connection,
     checkout: &Checkout,
-    analyzers: &[Box<dyn Analyzer>],
+    analyzers: &[&dyn Analyzer],
     mode: Mode,
     candidate: &Candidate,
     done: i64,
@@ -468,7 +505,7 @@ fn process(
                     lines,
                     cache: false,
                 },
-                None => match run_analyzer(analyzer.as_ref(), &candidate.rel, &bytes) {
+                None => match run_analyzer(*analyzer, &candidate.rel, &bytes) {
                     Ok(analysis) => Outcome::Facts {
                         analysis,
                         lines,
