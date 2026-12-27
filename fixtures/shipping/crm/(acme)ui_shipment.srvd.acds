@@ -1,0 +1,4 @@
+@EndUserText.label : 'Shipment service (CRM)'
+define service /acme/ui_shipment {
+  expose /acme/r_shipment as Shipment;
+}

@@ -1,0 +1,21 @@
+managed;
+strict ( 2 );
+
+define behavior for /ACME/R_SHIPMENT alias Shipment
+implementation in class /acme/bp_shipment unique
+persistent table zshipment
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+
+  field ( readonly ) ShipmentID;
+
+  action ( features : instance ) acceptShipment result [1] $self;
+  internal action recalcFreight;
+
+  determination setShipmentNumber on save { create; }
+  validation validateCarrier on save { create; field CarrierID; }
+}

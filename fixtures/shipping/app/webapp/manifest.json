@@ -1,0 +1,38 @@
+{
+  "_version": "1.32.0",
+  "sap.app": {
+    "id": "acme.shipment",
+    "type": "application",
+    "dataSources": {
+      "mainService": {
+        "uri": "/sap/opu/odata4/acme/ui_shipment_o4/srvd/acme/ui_shipment/0001/",
+        "type": "OData",
+        "settings": {
+          "odataVersion": "4.0"
+        }
+      },
+      "legacyService": {
+        "uri": "/sap/opu/odata/acme/ZSHIP_LEGACY_SRV/",
+        "type": "OData"
+      },
+      "partnerFeed": {
+        "uri": "/partner/odata/v4/shipments/",
+        "type": "OData"
+      }
+    }
+  },
+  "sap.ui5": {
+    "models": {
+      "": {
+        "dataSource": "mainService",
+        "settings": {
+          "synchronizationMode": "None"
+        }
+      },
+      "i18n": {
+        "type": "sap.ui.model.resource.ResourceModel",
+        "uri": "i18n/i18n.properties"
+      }
+    }
+  }
+}
