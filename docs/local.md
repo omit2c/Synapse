@@ -15,6 +15,7 @@ Override it with `--state-dir DIR` or `SYNAPSE_STATE_DIR`. On Unix the directory
 - `synapse.db`: the registry and browser tokens.
 - `credential`: the local bearer credential, mode 0600.
 - `service.lock`: held by a running `serve`.
+- `open.lock`: held for a moment while a command opens the database.
 - `service.json`: `{"port": N}`, written after the listener binds and removed on clean shutdown.
 
 ## Start and stop

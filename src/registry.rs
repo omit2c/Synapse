@@ -59,6 +59,14 @@ pub struct Registry {
 impl Registry {
     pub fn open(state_dir: &Path) -> Result<Self, OpenError> {
         create_state_dir(state_dir)?;
+        // One opener at a time. SQLite skips the busy timeout when it switches a new
+        // database to WAL, so concurrent first starts would fail with "database is locked".
+        let opening = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(state_dir.join("open.lock"))?;
+        opening.lock()?;
         let db = state_dir.join("synapse.db");
         // It holds session tokens, and the directory may predate us with looser permissions.
         // SQLite gives its WAL files the mode of the database.

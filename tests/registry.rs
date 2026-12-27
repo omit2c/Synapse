@@ -278,26 +278,29 @@ fn newer_schema_is_refused_without_changes() {
 
 #[test]
 fn concurrent_first_starts_all_succeed() {
-    let state = scratch("threads").join("state");
-    let barrier = Arc::new(Barrier::new(8));
-    let handles: Vec<_> = (0..8)
-        .map(|_| {
-            let state = state.clone();
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                barrier.wait();
-                Registry::open(&state).map(|_| ())
+    // Repeated because the race for a fresh database is narrow.
+    for _ in 0..25 {
+        let state = scratch("threads").join("state");
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let state = state.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    Registry::open(&state).map(|_| ())
+                })
             })
-        })
-        .collect();
-    for handle in handles {
-        handle.join().unwrap().unwrap();
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let conn = Connection::open(state.join("synapse.db")).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
     }
-    let conn = Connection::open(state.join("synapse.db")).unwrap();
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 1);
 }
 
 #[test]
