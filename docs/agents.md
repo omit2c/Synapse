@@ -20,9 +20,11 @@ command = "synapse"
 args = ["mcp"]
 ```
 
-Any other MCP client: a stdio server with the command `synapse mcp`. A client without MCP can run `synapse` commands; they give the same answers.
+Any other MCP client: a stdio server with the command `synapse mcp`. A client without MCP can run `synapse` commands; they give the same answers, unless the client's sandbox blocks connections to your own machine. Codex blocks them by default (`Operation not permitted`), so connect Codex through MCP.
 
 T3 Code starts Codex and Claude Code itself, so it uses whatever those two are set up with.
+
+What we tried with real clients, and what came out, is in [the handover trial](validation/handover.md).
 
 ## Skills
 
