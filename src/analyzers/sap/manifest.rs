@@ -99,13 +99,20 @@ pub fn app(path: &str, text: &str, system: Option<&str>) -> Result<Analysis, Str
 /// the service definition. V2: `/sap/opu/odata/NS/NAME/` names the binding. `sap` means no namespace.
 // ponytail: a V2 address names only the binding; its service definition is not read from the address. Upgrade: read the V2 metadata.
 fn odata_targets(address: &str) -> Option<Vec<(&'static str, String)>> {
-    let parts: Vec<&str> = address.split('/').filter(|part| !part.is_empty()).collect();
+    let path = address.split(['?', '#']).next()?;
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     match parts.as_slice() {
-        ["sap", "opu", "odata4", ns, name, "srvd", srvd_ns, srvd, _version] => Some(vec![
-            ("SRVB", object(ns, name)),
-            ("SRVD", object(srvd_ns, srvd)),
-        ]),
-        ["sap", "opu", "odata", ns, name] => Some(vec![("SRVB", object(ns, name))]),
+        ["sap", "opu", "odata4", ns, name, "srvd" | "srvd_a2x", srvd_ns, srvd, _version] => {
+            Some(vec![
+                ("SRVB", object(ns, name)),
+                ("SRVD", object(srvd_ns, srvd)),
+            ])
+        }
+        ["sap", "opu", "odata", ns, name] => {
+            // `NAME;v=2` asks for a version of the same service.
+            let name = name.split(';').next().unwrap_or(name);
+            Some(vec![("SRVB", object(ns, name))])
+        }
         _ => None,
     }
 }
@@ -285,6 +292,18 @@ mod tests {
         assert_eq!(
             app("app/manifest.json", "{\n\"sap.app\": [}", None).unwrap_err(),
             "line 2: expected a value"
+        );
+    }
+
+    #[test]
+    fn addresses_with_a_query_a_version_or_a_web_api_binding() {
+        assert_eq!(
+            odata_targets("/sap/opu/odata4/sap/zapi_o4/srvd_a2x/sap/zapi/0001/?sap-client=100"),
+            Some(vec![("SRVB", "zapi_o4".into()), ("SRVD", "zapi".into())])
+        );
+        assert_eq!(
+            odata_targets("/sap/opu/odata/sap/ZUI_X;v=2/"),
+            Some(vec![("SRVB", "ZUI_X".into())])
         );
     }
 }

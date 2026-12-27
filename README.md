@@ -13,7 +13,7 @@ Synapse is a local-first code navigation project for developers and coding agent
 
 ## What works today
 
-The local service registers source directories and worktrees, finds the checkout that contains a path, keeps a file index that follows edits, and answers authenticated requests on `127.0.0.1`. See [running the local service](docs/local.md). For TypeScript and TSX the index also records imports, calls, JSX use, exports and the gaps it cannot resolve; see [React and TypeScript analysis](docs/analyzers/react.md).
+The local service registers source directories and worktrees, finds the checkout that contains a path, keeps a file index that follows edits, and answers authenticated requests on `127.0.0.1`. See [running the local service](docs/local.md). For TypeScript and TSX the index also records imports, calls, JSX use, exports and the gaps it cannot resolve; see [React and TypeScript analysis](docs/analyzers/react.md). It follows exported SAP sources from a Fiori model through OData, CDS and RAP to ABAP and its tables; see [SAP analysis](docs/analyzers/sap.md).
 
 ```sh
 cargo run -- init path/to/project

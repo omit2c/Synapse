@@ -145,3 +145,16 @@ fn broken_xml_keeps_the_old_facts_as_stale_and_counts_the_file_failed() {
         .any(|fact| fact.key == "sap:ERP/SRVB//ACME/UI_SHIPMENT_O4"
             && fact.kind == "service-binding"));
 }
+
+#[test]
+fn endless_nesting_in_xml_is_a_file_error_and_not_a_crash() {
+    let fixture = Fixture::open("shipping", "nesting");
+    fixture.write(BINDING_FILE, &"<a>".repeat(300_000));
+    fixture.index();
+    let status = fixture
+        .registry
+        .index_status(&fixture.checkout.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!((status.state.as_str(), status.failed), ("ready", 1));
+}

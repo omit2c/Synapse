@@ -11,8 +11,6 @@ mod lex;
 mod manifest;
 mod xml;
 
-use std::fmt::Write as _;
-
 use sha2::{Digest, Sha256};
 
 use crate::graph::{hex, Analysis, Edge, Fact, Gap};
@@ -113,7 +111,9 @@ impl Config {
     }
 
     fn add(&mut self, base: &str, entry: &str, system: &str) {
-        let folder = join(base, entry);
+        let Some(folder) = join(base, entry) else {
+            return;
+        };
         if !self.mapped.iter().any(|(known, _)| *known == folder) {
             self.mapped.push((folder, system.to_string()));
         }
@@ -155,23 +155,20 @@ fn holds(folder: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// `base` joined with `entry`, both `/`-separated, with `.` and empty parts removed.
-fn join(base: &str, entry: &str) -> String {
-    let mut parts: Vec<&str> = base
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
-        .collect();
+/// `base` joined with `entry`, both `/`-separated. None when the result leaves the checkout.
+fn join(base: &str, entry: &str) -> Option<String> {
     let entry = entry.replace('\\', "/");
-    for part in entry.split('/') {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in base.split('/').chain(entry.split('/')) {
         match part {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                parts.pop()?;
             }
             part => parts.push(part),
         }
     }
-    parts.join("/")
+    Some(parts.join("/"))
 }
 
 pub struct Sap {
@@ -205,11 +202,12 @@ impl Analyzer for Sap {
                 json::parse(text)?;
                 Ok(Analysis::default())
             }
-            Source::Manifest => manifest::app(path, text, self.config.mapped_system(path)),
+            Source::Manifest => manifest::app(path, text, self.config.system(path).as_deref()),
             _ => {
                 let (system, configured) = match self.config.system(path) {
                     Some(system) => (system, true),
-                    None => (format!("?{}", folder_of(path)), false),
+                    // Never `?` alone, which is what an unlinked app names.
+                    None => (format!("?./{}", folder_of(path)), false),
                 };
                 let mut analysis = match source_kind {
                     Source::SrvbXml => xml::binding(&system, path, text)?,
@@ -238,20 +236,10 @@ impl Analyzer for Sap {
         if files.is_empty() {
             return None;
         }
-        // The stamp covers every configuration file, so a changed setting reanalyzes the objects.
-        let mut digest = Sha256::new();
-        for (path, bytes) in files {
-            digest.update((path.len() as u64).to_be_bytes());
-            digest.update(path.as_bytes());
-            digest.update((bytes.len() as u64).to_be_bytes());
-            digest.update(bytes);
-        }
-        let mut stamp = String::from("sap-1+");
-        let _ = write!(stamp, "{}", hex(&digest.finalize()));
-        Some(Box::new(Sap {
-            config: Config::from_files(files),
-            stamp,
-        }))
+        let config = Config::from_files(files);
+        // The stamp covers what the files configure, so an unrelated change reanalyzes nothing.
+        let stamp = format!("sap-1+{}", hex(&Sha256::digest(format!("{config:?}"))));
+        Some(Box::new(Sap { config, stamp }))
     }
 }
 
@@ -468,5 +456,39 @@ mod tests {
             .find(|fact| fact.kind == "cds-view")
             .unwrap();
         assert_eq!((fact.start_line, fact.end_line), (1, 3));
+    }
+
+    #[test]
+    fn an_unlinked_app_never_reaches_an_object_in_the_checkout_root() {
+        let manifest = r#"{"sap.app": {"dataSources": {"m": {"uri": "/sap/opu/odata/sap/ZB/"}}}}"#;
+        let app = analyze("app/manifest.json", manifest);
+        let binding = analyze("zb.srvb.json", r#"{"services": []}"#);
+        assert_ne!(app.edges[0].target_key, binding.facts[0].key);
+    }
+
+    #[test]
+    fn an_app_inside_a_system_folder_belongs_to_it() {
+        let abapgit = configured(&[("erp/.abapgit.xml", "<abapGit/>")]);
+        let manifest = r#"{"sap.app": {"dataSources": {"m": {"uri": "/sap/opu/odata/sap/ZB/"}}}}"#;
+        let app = abapgit
+            .analyze("erp/app/manifest.json", manifest.as_bytes())
+            .unwrap();
+        assert_eq!(app.edges[0].target_key, "sap:erp/SRVB/ZB");
+    }
+
+    #[test]
+    fn a_folder_outside_the_checkout_configures_nothing() {
+        let config = Config::from_files(&[(
+            ".synapse-sap.json".into(),
+            br#"{"systems": {"ERP": ["../erp"]}}"#.to_vec(),
+        )]);
+        assert_eq!(config.system("erp/x.ddls.acds"), None);
+    }
+
+    #[test]
+    fn unrelated_changes_in_a_configuration_keep_the_stamp() {
+        let one = configured(&[("erp/.abapgit.xml", "<abapGit/>")]);
+        let two = configured(&[("erp/.abapgit.xml", "<abapGit> </abapGit>")]);
+        assert_eq!(one.stamp(), two.stamp());
     }
 }

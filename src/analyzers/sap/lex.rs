@@ -59,7 +59,7 @@ pub fn group_end(tokens: &[Token], open: usize) -> Option<usize> {
     None
 }
 
-/// Tokens of CDS and behavior sources. `//` and `/* */` are comments; `'` and `"` are strings.
+/// Tokens of CDS and behavior sources. `//`, `--` and `/* */` are comments; `'` and `"` are strings.
 pub fn cds(source: &str) -> Result<Vec<Token>, String> {
     let chars: Vec<char> = source.chars().collect();
     let mut out = Vec::new();
@@ -72,7 +72,7 @@ pub fn cds(source: &str) -> Result<Vec<Token>, String> {
             at += 1;
         } else if c.is_whitespace() {
             at += 1;
-        } else if c == '/' && next == Some('/') {
+        } else if (c == '/' || c == '-') && next == Some(c) {
             while at < chars.len() && chars[at] != '\n' {
                 at += 1;
             }
@@ -100,6 +100,10 @@ pub fn cds(source: &str) -> Result<Vec<Token>, String> {
             loop {
                 match chars.get(at) {
                     None => return Err(format!("line {start}: string is not closed")),
+                    Some('\\') if chars.get(at + 1).is_some_and(|c| *c != '\n') => {
+                        text.push(chars[at + 1]);
+                        at += 2;
+                    }
                     Some(&quote) if quote == c => {
                         if chars.get(at + 1) == Some(&c) {
                             text.push(c);

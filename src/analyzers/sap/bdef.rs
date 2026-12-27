@@ -14,22 +14,18 @@ struct Header<'a> {
 /// One behavior definition: its root, each entity, and what each operation does.
 pub fn analyze(system: &str, text: &str) -> Result<Analysis, String> {
     let tokens = lex::cds(text)?;
-    let first = tokens
-        .iter()
-        .position(|token| token.word("define"))
-        .ok_or_else(|| fail(1, "no behavior definition"))?;
+    let Some(first) = next_behavior(&tokens, 0) else {
+        let extends = tokens.iter().find(|token| token.word("extend"));
+        return match extends {
+            Some(token) => Ok(Analysis {
+                gaps: vec![gap(token.line, "behavior extensions are not followed")],
+                ..Analysis::default()
+            }),
+            None => Err(fail(1, "no behavior definition")),
+        };
+    };
     let header = header_of(&tokens[..first]);
-    if !(tokens.get(first + 1).is_some_and(|t| t.word("behavior"))
-        && tokens.get(first + 2).is_some_and(|t| t.word("for")))
-    {
-        return Err(fail(tokens[first].line, "behavior expected after define"));
-    }
-    let root = tokens
-        .get(first + 3)
-        .filter(|token| token.is_word())
-        .ok_or_else(|| fail(tokens[first].line, "root entity name expected"))?
-        .text
-        .clone();
+    let root = tokens[first + 3].text.clone();
     let mut out = Analysis::default();
     out.facts.push(fact(
         key(system, "BDEF", &root),
@@ -38,11 +34,22 @@ pub fn analyze(system: &str, text: &str) -> Result<Analysis, String> {
         1,
         lines(text),
     ));
-    let mut at = first;
-    while let Some(offset) = tokens[at..].iter().position(|token| token.word("define")) {
-        at = entity(system, &header, &root, &tokens, at + offset, &mut out)?;
+    let mut at = 0;
+    while let Some(define) = next_behavior(&tokens, at) {
+        at = entity(system, &header, &root, &tokens, define, &mut out)?;
     }
     Ok(out)
+}
+
+/// Index of the next `define behavior for NAME`. Other definitions, such as
+/// `define authorization context`, are passed over.
+fn next_behavior(tokens: &[Token], from: usize) -> Option<usize> {
+    tokens[from..]
+        .windows(4)
+        .position(|w| {
+            w[0].word("define") && w[1].word("behavior") && w[2].word("for") && w[3].is_word()
+        })
+        .map(|offset| from + offset)
 }
 
 /// The header before the first `define`: `managed`, `unmanaged`, `projection` or `interface`,
@@ -82,10 +89,7 @@ fn entity(
     define: usize,
     out: &mut Analysis,
 ) -> Result<usize, String> {
-    let name = tokens
-        .get(define + 3)
-        .filter(|token| token.is_word())
-        .ok_or_else(|| fail(tokens[define].line, "entity name expected"))?;
+    let name = &tokens[define + 3];
     let alias = if tokens.get(define + 4).is_some_and(|t| t.word("alias")) {
         tokens
             .get(define + 5)
@@ -163,10 +167,9 @@ fn entity(
             .ok_or_else(|| fail(tokens[start].line, "statement is not closed"))?;
         at = stop;
         let statement = &tokens[start..stop];
-        if statement.len() <= 2
-            && statement
-                .first()
-                .is_some_and(|t| t.word("create") || t.word("update") || t.word("delete"))
+        if ["create", "update", "delete"]
+            .iter()
+            .any(|word| statement[0].word(word))
         {
             unmanaged_standard |= header.kind == "unmanaged";
             continue;
@@ -275,7 +278,10 @@ fn operation(statement: &[Token]) -> Option<Operation> {
             determine = true;
         } else if token.word("action") {
             action = true;
-        } else if !(token.word("internal") || token.word("static") || token.word("factory")) {
+        } else if !["internal", "static", "default", "factory", "repeatable"]
+            .iter()
+            .any(|word| token.word(word))
+        {
             break;
         }
         at += 1;
@@ -512,5 +518,33 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, "line 3: body is not closed");
+    }
+
+    #[test]
+    fn an_extension_is_a_gap_and_not_an_error() {
+        for text in [
+            "extension using interface zi implementation in class zbp unique;\nextend behavior for T { action a; }",
+            "extension for projection;\nextend behavior for T { use action a; }",
+        ] {
+            let analysis = analyze("ERP", text).unwrap();
+            assert!(analysis.facts.is_empty());
+            assert_eq!(analysis.gaps.len(), 1);
+        }
+    }
+
+    #[test]
+    fn other_definitions_before_the_first_behavior_are_skipped() {
+        let text = "managed implementation in class zbp unique;\ndefine own authorization context { 'X'; }\ndefine behavior for zr alias T\npersistent table zt\n{\n  static default factory action make [1];\n  create ( precheck );\n}";
+        let analysis = analyze("ERP", text).unwrap();
+        fact_of(&analysis, "sap:ERP/BDEF/ZR#T~MAKE");
+        assert!(edges(&analysis)
+            .iter()
+            .any(|e| e.1 == "handled-by" && e.2 == "sap:ERP/CLAS/ZBP#T~MAKE"));
+    }
+
+    #[test]
+    fn unmanaged_standard_operations_with_options_are_a_gap() {
+        let text = "unmanaged implementation in class zbp unique;\ndefine behavior for zr alias T\n{\n  create ( features : global );\n}";
+        assert_eq!(analyze("ERP", text).unwrap().gaps.len(), 1);
     }
 }

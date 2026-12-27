@@ -10,18 +10,21 @@ use crate::graph::Analysis;
 /// Classes of the file, by lowercase name.
 type Classes = HashMap<String, Class>;
 
+/// Declared names, lowercase, each with its class when it is a reference to one.
+type Names = HashMap<String, Option<String>>;
+
 #[derive(Default)]
 struct Class {
     public: bool,
     methods: HashMap<String, Method>,
+    attributes: Names,
 }
 
 #[derive(Default, Clone)]
 struct Method {
     /// `alias`, `operation` of the behavior operation this method handles.
     handler: Option<(String, String)>,
-    /// ponytail: parameter names only; their types are not read.
-    params: Vec<String>,
+    params: Names,
 }
 
 /// The method whose body is being read.
@@ -31,9 +34,8 @@ struct Scope {
     name: String,
     start: u32,
     class: String,
-    declared: HashSet<String>,
-    /// Class of each variable with a known type, lowercase.
-    types: HashMap<String, String>,
+    /// Attributes, parameters and variables. The nearest declaration wins.
+    names: Names,
     reported: HashSet<String>,
 }
 
@@ -89,24 +91,45 @@ pub fn analyze(system: &str, path: &str, text: &str) -> Result<Analysis, String>
         } else if head == "METHOD" {
             if let (Some(open), None) = (&class, &scope) {
                 let name = word(statement, 1).map_or(String::new(), |t| t.text.clone());
-                let method = classes
-                    .get(&open.name.to_lowercase())
+                let owner = classes.get(&open.name.to_lowercase());
+                let method = owner
                     .and_then(|c| c.methods.get(&name.to_lowercase()))
                     .cloned()
                     .unwrap_or_default();
+                let mut names = owner.map(|c| c.attributes.clone()).unwrap_or_default();
+                names.extend(method.params);
+                let method_key = method_key(system, &pool, &open.name, &name, &classes);
+                if statement.iter().any(|t| t.word("DATABASE")) {
+                    out.gaps.push(gap(
+                        statement[0].line,
+                        "database procedures are not followed",
+                    ));
+                    // Everything it reads from the dictionary is listed after USING.
+                    let using = statement.iter().position(|t| t.word("USING"));
+                    for at in using.map_or(0..0, |using| using + 1..statement.len()) {
+                        if let Some(used) = word(statement, at) {
+                            let part = word_punct(statement, at + 1, "=>")
+                                || word_punct(statement, at - 1, "=>");
+                            if !part {
+                                let target = key(system, "DATA", &used.text);
+                                out.edges
+                                    .push(edge(&method_key, "reads", target, used.line));
+                            }
+                        }
+                    }
+                }
                 let kind = if method.handler.is_some() {
                     "handler"
                 } else {
                     "method"
                 };
                 scope = Some(Scope {
-                    key: method_key(system, &pool, &open.name, &name, &classes),
+                    key: method_key,
                     kind,
                     name,
                     start: statement[0].line,
                     class: open.name.clone(),
-                    declared: method.params.into_iter().collect(),
-                    types: HashMap::new(),
+                    names,
                     reported: HashSet::new(),
                 });
             }
@@ -139,8 +162,14 @@ struct Lexer<'a> {
     chars: &'a [char],
     at: usize,
     line: u32,
+    /// Depth of templates inside templates.
+    depth: u32,
+    /// Where the current statement starts in `out`.
+    statement: usize,
     out: Vec<Token>,
 }
+
+const MAX_TEMPLATE_DEPTH: u32 = 50;
 
 fn tokens(text: &str) -> Result<Vec<Token>, String> {
     let chars: Vec<char> = text.chars().collect();
@@ -148,6 +177,8 @@ fn tokens(text: &str) -> Result<Vec<Token>, String> {
         chars: &chars,
         at: 0,
         line: 1,
+        depth: 0,
+        statement: 0,
         out: Vec::new(),
     };
     while lexer.at < chars.len() {
@@ -251,17 +282,62 @@ impl Lexer<'_> {
         let line = self.line;
         self.at += len;
         self.push(Kind::Punct, text, line);
+        if len == 2 && c == '#' {
+            // A pragma such as `##NO_TEXT` is not code.
+            self.out.pop();
+            while self
+                .peek(0)
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            {
+                self.at += 1;
+            }
+        } else if c == '.' && self.depth == 0 {
+            self.end_statement();
+        }
+    }
+
+    /// Skips code of another language, which has its own comments and strings: the body of a
+    /// database procedure and native SQL.
+    fn end_statement(&mut self) {
+        let statement = &self.out[self.statement..];
+        self.statement = self.out.len();
+        let end = if word_at(statement, 0, "METHOD") && word_at(statement, 3, "DATABASE") {
+            "endmethod"
+        } else if word_at(statement, 0, "EXEC") && word_at(statement, 1, "SQL") {
+            "endexec"
+        } else {
+            return;
+        };
+        while self.at < self.chars.len() {
+            let line: String = self.chars[self.at..]
+                .iter()
+                .take_while(|c| **c != '\n')
+                .collect();
+            if line.trim_start().to_lowercase().starts_with(end) {
+                return;
+            }
+            self.at += line.chars().count();
+            if self.at < self.chars.len() {
+                self.at += 1;
+                self.line += 1;
+            }
+        }
     }
 
     /// `|text {expression} text|`: the text is skipped, the expressions are lexed.
     fn template(&mut self) -> Result<(), String> {
         let start = self.line;
+        if self.depth == MAX_TEMPLATE_DEPTH {
+            return Err(fail(start, "templates are nested too deeply"));
+        }
+        self.depth += 1;
         self.at += 1;
         loop {
             match self.peek(0) {
                 None => return Err(fail(start, "template is not closed")),
                 Some('|') => {
                     self.at += 1;
+                    self.depth -= 1;
                     return Ok(());
                 }
                 Some('\\') => self.at += 2,
@@ -367,13 +443,17 @@ fn declarations(
             let Some(name) = word(statement, 1) else {
                 continue;
             };
-            if statement
-                .iter()
-                .any(|t| t.word("DEFERRED") || t.word("LOAD"))
-            {
+            if statement.iter().any(|t| {
+                t.word("DEFERRED")
+                    || t.word("LOAD")
+                    || t.word("FRIENDS") && word_at(statement, 3, "LOCAL")
+            }) {
                 continue;
             }
-            let public = statement.iter().any(|t| t.word("PUBLIC"));
+            // `CREATE PUBLIC` says who may create objects, not that the class is global.
+            let public = statement
+                .windows(2)
+                .any(|w| w[1].word("PUBLIC") && !w[0].word("CREATE"));
             if public {
                 if pool.is_none() {
                     pool = Some(name.text.clone());
@@ -397,12 +477,16 @@ fn declarations(
                 name.text.to_lowercase(),
                 Class {
                     public,
-                    methods: HashMap::new(),
+                    ..Class::default()
                 },
             );
             current = Some(name.text.to_lowercase());
         } else if head == "ENDCLASS" {
             current = None;
+        } else if head == "DATA" || head == "CLASS-DATA" {
+            if let Some(class) = current.as_ref().and_then(|lower| classes.get_mut(lower)) {
+                class.attributes.extend(names_of(statement));
+            }
         } else if head == "METHODS" || head == "CLASS-METHODS" {
             let class = current.as_ref().and_then(|lower| classes.get_mut(lower));
             if let (Some(class), Some(name)) = (class, word(statement, 1)) {
@@ -426,23 +510,40 @@ fn method_of(statement: &[Token]) -> Method {
         let names_handler = before.word("ACTION") || before.word("FUNCTION") || before.word("FOR");
         names_handler.then(|| (alias.to_string(), operation.to_string()))
     });
-    let mut params = Vec::new();
-    for (at, token) in statement.iter().enumerate() {
-        let names = ["IMPORTING", "EXPORTING", "CHANGING", "RETURNING"]
-            .iter()
-            .any(|word| token.word(word));
-        if names {
-            if let Some(name) = word(statement, at + 1) {
-                params.push(name.text.to_lowercase());
-            }
-        }
-        if token.word("VALUE") && word_punct(statement, at + 1, "(") {
-            if let Some(name) = word(statement, at + 2) {
-                params.push(name.text.to_lowercase());
-            }
+    Method {
+        handler,
+        params: names_of(statement),
+    }
+}
+
+/// The names a declaration types, `NAME TYPE ...`, and `NAME` right after its keyword.
+fn names_of(statement: &[Token]) -> Names {
+    let mut names = Names::new();
+    if statement[0].word("DATA") || statement[0].word("CLASS-DATA") {
+        if let Some(name) = word(statement, 1) {
+            names.insert(name.text.to_lowercase(), None);
         }
     }
-    Method { handler, params }
+    for at in 1..statement.len() {
+        if !(statement[at].word("TYPE") || statement[at].word("LIKE")) {
+            continue;
+        }
+        // `VALUE(name) TYPE` and `name TYPE`.
+        let name = if statement[at - 1].punct(")") {
+            at.checked_sub(2).and_then(|at| word(statement, at))
+        } else {
+            word(statement, at - 1)
+        };
+        let Some(name) = name else {
+            continue;
+        };
+        let reference = word_at(statement, at + 1, "REF") && word_at(statement, at + 2, "TO");
+        let class = word(statement, at + 3)
+            .filter(|_| reference && !word_punct(statement, at + 4, "=>"))
+            .map(|class| class.text.to_lowercase());
+        names.insert(name.text.to_lowercase(), class);
+    }
+    names
 }
 
 /// The key of a method: the handler key for a handler, `CLAS/POOL#CLASS=>NAME` for a local class,
@@ -457,6 +558,11 @@ fn method_key(system: &str, pool: &str, class: &str, method: &str, classes: &Cla
     }
     match known {
         Some(c) if !c.public => key(system, "CLAS", &format!("{pool}#{class}=>{method}")),
+        // A class that is not in this file and starts with L, as in `lcl_`, is a local class of the
+        // pool's other files. If it is not there, the target stays unresolved.
+        None if class.to_lowercase().starts_with('l') => {
+            key(system, "CLAS", &format!("{pool}#{class}=>{method}"))
+        }
         _ => key(system, "CLAS", &format!("{class}#{method}")),
     }
 }
@@ -473,7 +579,7 @@ fn read(
     note_declarations(statement, scope);
     let caller = scope.key.clone();
     let first = statement[0].upper();
-    let select = statement.iter().any(|t| t.word("SELECT"));
+    let select = statement.iter().position(|t| t.word("SELECT"));
 
     // Writes by the statement's first word. `DELETE itab` and `MODIFY itab FROM wa` on an internal
     // table write nothing, so declared names are skipped.
@@ -484,7 +590,10 @@ fn read(
         }
         "INSERT" if word_punct(statement, 1, "(") => statement.get(1),
         "UPDATE" => statement.get(1),
-        "DELETE" if word_at(statement, 1, "FROM") => statement.get(2),
+        // These three delete a data cluster, not rows.
+        "DELETE" if word_at(statement, 1, "FROM") => statement
+            .get(2)
+            .filter(|t| !["DATABASE", "MEMORY", "SHARED"].iter().any(|w| t.word(w))),
         "MODIFY" if !word_at(statement, 1, "ENTITIES") && word_at(statement, 2, "FROM") => {
             statement.get(1)
         }
@@ -494,7 +603,7 @@ fn read(
         out.gaps.push(gap(target.line, "dynamic table name"));
     }
     if let Some(target) = written.filter(|t| {
-        t.is_word() && !t.word("TABLE") && !scope.declared.contains(&t.text.to_lowercase())
+        t.is_word() && !t.word("TABLE") && !scope.names.contains_key(&t.text.to_lowercase())
     }) {
         out.edges.push(edge(
             &caller,
@@ -503,12 +612,21 @@ fn read(
             target.line,
         ));
     }
-    // Entity manipulation language: READ and MODIFY ENTITIES OF name, and EXECUTE in an ENTITY part.
-    if (first == "READ" || first == "MODIFY")
-        && word_at(statement, 1, "ENTITIES")
-        && word_at(statement, 2, "OF")
-    {
-        if let Some(root) = word(statement, 3) {
+    if first == "EXEC" {
+        out.gaps
+            .push(gap(statement[0].line, "native SQL is not followed"));
+    }
+    // Entity manipulation language: READ and MODIFY ENTITIES OF name or ENTITY name, and EXECUTE
+    // in an ENTITY part.
+    if first == "READ" || first == "MODIFY" {
+        let named = if word_at(statement, 1, "ENTITIES") && word_at(statement, 2, "OF") {
+            word(statement, 3)
+        } else if word_at(statement, 1, "ENTITY") {
+            word(statement, 2)
+        } else {
+            None
+        };
+        if let Some(root) = named {
             let kind = if first == "READ" { "reads" } else { "writes" };
             out.edges.push(edge(
                 &caller,
@@ -521,12 +639,16 @@ fn read(
     let root = (0..statement.len())
         .find(|&at| word_at(statement, at, "ENTITIES") && word_at(statement, at + 1, "OF"))
         .and_then(|at| word(statement, at + 2));
+    let mut entity: Option<&Token> = None;
+    let mut created: Option<usize> = None;
     for at in 0..statement.len() {
         let token = &statement[at];
         if let Some(root) = root {
-            let execute = token.word("ENTITY") && word_at(statement, at + 2, "EXECUTE");
+            if token.word("ENTITY") {
+                entity = word(statement, at + 1);
+            }
             if let (true, Some(alias), Some(operation)) =
-                (execute, word(statement, at + 1), word(statement, at + 3))
+                (token.word("EXECUTE"), entity, word(statement, at + 1))
             {
                 let target = key(
                     system,
@@ -541,6 +663,11 @@ fn read(
         // CALL FUNCTION 'NAME'
         if token.word("CALL") && word_at(statement, at + 1, "FUNCTION") {
             match statement.get(at + 2) {
+                Some(name)
+                    if name.kind == Kind::Str && word_at(statement, at + 3, "DESTINATION") =>
+                {
+                    out.gaps.push(gap(name.line, "remote function call"));
+                }
                 Some(name) if name.kind == Kind::Str => {
                     out.edges.push(edge(
                         &caller,
@@ -554,14 +681,19 @@ fn read(
             }
         }
         // SELECT ... FROM name and JOIN name read the table. `@` marks a host variable.
-        if select && (token.word("FROM") || token.word("JOIN")) {
-            match statement.get(at + 1) {
+        if select.is_some_and(|select| select < at) && (token.word("FROM") || token.word("JOIN")) {
+            // `(name)` is dynamic; `( name AS ... JOIN` is a joined source in parentheses.
+            let mut from = at + 1;
+            while word_punct(statement, from, "(") && !word_punct(statement, from + 2, ")") {
+                from += 1;
+            }
+            match statement.get(from) {
                 Some(target) if target.punct("(") => {
                     out.gaps.push(gap(target.line, "dynamic table name"))
                 }
                 Some(target)
                     if target.is_word()
-                        && !scope.declared.contains(&target.text.to_lowercase()) =>
+                        && !scope.names.contains_key(&target.text.to_lowercase()) =>
                 {
                     out.edges.push(edge(
                         &caller,
@@ -584,9 +716,25 @@ fn read(
         // Class=>method( and CALL METHOD Class=>method
         if let (Some(class), true) = (word(statement, at), word_punct(statement, at + 1, "=>")) {
             if let Some(method) = word(statement, at + 2) {
-                let call = word_punct(statement, at + 3, "(")
-                    || word_at(statement, at.wrapping_sub(1), "METHOD");
-                if call {
+                let before = |words: &[&str]| {
+                    at > 0 && words.iter().any(|word| statement[at - 1].word(word))
+                };
+                let call = word_punct(statement, at + 3, "(") || before(&["METHOD"]);
+                // `VALUE class=>type( )` constructs a type, and `class=>constant-field` is no method.
+                let constructs = before(&[
+                    "NEW",
+                    "VALUE",
+                    "CONV",
+                    "CORRESPONDING",
+                    "CAST",
+                    "COND",
+                    "SWITCH",
+                    "EXACT",
+                    "REDUCE",
+                    "REF",
+                    "FILTER",
+                ]);
+                if call && !constructs && !method.text.contains('-') {
                     let target = method_key(system, pool, &class.text, &method.text, classes);
                     out.edges.push(edge(&caller, "calls", target, method.line));
                 }
@@ -598,6 +746,7 @@ fn read(
                 (word(statement, at + 1), group_end(statement, at + 2))
             {
                 if word_punct(statement, close, "->") {
+                    created = Some(close);
                     if let Some(method) = word(statement, close + 1) {
                         let target = method_key(system, pool, &class.text, &method.text, classes);
                         out.edges.push(edge(&caller, "calls", target, method.line));
@@ -605,24 +754,45 @@ fn read(
                 }
             }
         }
+        // call( )->method( and rows[ 1 ]->method( : the class is not known here
+        if (token.punct(")") || token.punct("]"))
+            && word_punct(statement, at + 1, "->")
+            && word(statement, at + 2).is_some()
+            && word_punct(statement, at + 3, "(")
+            && created != Some(at + 1)
+            && scope.reported.insert(")".into())
+        {
+            out.gaps.push(gap(
+                token.line,
+                "method call on the result of an expression",
+            ));
+        }
         // ->( : a method chosen at run time
         if token.punct("->") && word_punct(statement, at + 1, "(") {
             out.gaps.push(gap(token.line, "dynamic method name"));
         }
         // variable->method( and me->method(
         if let (Some(var), true) = (word(statement, at), word_punct(statement, at + 1, "->")) {
-            if let (Some(method), true) =
-                (word(statement, at + 2), word_punct(statement, at + 3, "("))
-            {
+            let call =
+                word_punct(statement, at + 3, "(") || (at > 0 && statement[at - 1].word("METHOD"));
+            if let (Some(method), true) = (word(statement, at + 2), call) {
                 let lower = var.text.to_lowercase();
-                if lower == "me" {
-                    let target = method_key(system, pool, &scope.class, &method.text, classes);
-                    out.edges.push(edge(&caller, "calls", target, method.line));
-                } else if let Some(class) = scope.types.get(&lower).cloned() {
+                // `me->attribute->` is the own attribute; any other `x->attribute->` is not.
+                let foreign = at > 0
+                    && (statement[at - 1].punct("=>")
+                        || (statement[at - 1].punct("->")
+                            && !word_at(statement, at.wrapping_sub(2), "ME")));
+                let class = if foreign {
+                    None
+                } else if lower == "me" {
+                    Some(scope.class.clone())
+                } else {
+                    scope.names.get(&lower).cloned().flatten()
+                };
+                if let Some(class) = class {
                     let target = method_key(system, pool, &class, &method.text, classes);
                     out.edges.push(edge(&caller, "calls", target, method.line));
                 } else if scope.reported.insert(lower) {
-                    // ponytail: a variable typed by an attribute or a parameter is not followed.
                     out.gaps
                         .push(gap(var.line, "method call on a variable of unknown type"));
                 }
@@ -638,7 +808,9 @@ fn read(
                 .get(&scope.class.to_lowercase())
                 .is_some_and(|c| c.methods.contains_key(&method.text.to_lowercase()));
             // ponytail: unqualified calls reach only the methods of the same class.
-            if own && !qualified && word_punct(statement, at + 1, "(") {
+            let call =
+                word_punct(statement, at + 1, "(") || (at > 0 && statement[at - 1].word("METHOD"));
+            if own && !qualified && call {
                 let target = method_key(system, pool, &scope.class, &method.text, classes);
                 out.edges.push(edge(&caller, "calls", target, method.line));
             }
@@ -648,52 +820,36 @@ fn read(
 
 /// Names declared in the statement, and the classes of variables typed by it.
 fn note_declarations(statement: &[Token], scope: &mut Scope) {
+    if ["DATA", "CONSTANTS", "STATICS"]
+        .iter()
+        .any(|word| statement[0].word(word))
+    {
+        scope.names.extend(names_of(statement));
+    }
     for (at, token) in statement.iter().enumerate() {
-        if !(token.word("DATA") || token.word("CONSTANTS") || token.word("STATICS")) {
-            continue;
-        }
-        if word_punct(statement, at + 1, "(") {
-            if let Some(name) = word(statement, at + 2) {
-                scope.declared.insert(name.text.to_lowercase());
-            }
-        } else if at == 0 {
-            if let Some(name) = word(statement, at + 1) {
-                scope.declared.insert(name.text.to_lowercase());
-            }
+        let inline =
+            (token.word("DATA") || token.word("FINAL")) && word_punct(statement, at + 1, "(");
+        if let (true, Some(name)) = (inline, word(statement, at + 2)) {
+            scope.names.insert(name.text.to_lowercase(), None);
         }
     }
-    let typed = statement.first().is_some_and(|t| t.word("DATA"))
-        && word_at(statement, 2, "TYPE")
-        && word_at(statement, 3, "REF")
-        && word_at(statement, 4, "TO");
-    if typed {
-        if let (Some(var), Some(class)) = (word(statement, 1), word(statement, 5)) {
-            scope
-                .types
-                .insert(var.text.to_lowercase(), class.text.to_lowercase());
-        }
-    }
-    for at in 0..statement.len() {
+    for at in 1..statement.len() {
         if !(statement[at].punct("=") && word_at(statement, at + 1, "NEW")) {
             continue;
         }
-        let Some(class) = word(statement, at + 2) else {
-            continue;
-        };
-        // DATA(var) = NEW class( ) declares var; otherwise the word before = is the variable.
-        let declared_inline = at >= 4
-            && statement[at - 1].punct(")")
-            && statement[at - 3].punct("(")
-            && statement[at - 4].word("DATA");
-        let var = if declared_inline {
-            statement.get(at - 2)
+        // `DATA(name) = NEW class( )` and `name = NEW class( )`.
+        let var = if statement[at - 1].punct(")") {
+            at.checked_sub(2).and_then(|at| word(statement, at))
         } else {
-            at.checked_sub(1).and_then(|p| statement.get(p))
+            word(statement, at - 1)
         };
-        if let Some(var) = var.filter(|t| t.is_word()) {
+        if let (Some(var), Some(class)) = (var, word(statement, at + 2)) {
+            // A declared type stays: another branch may assign another class.
             scope
-                .types
-                .insert(var.text.to_lowercase(), class.text.to_lowercase());
+                .names
+                .entry(var.text.to_lowercase())
+                .or_default()
+                .get_or_insert(class.text.to_lowercase());
         }
     }
 }
@@ -1008,5 +1164,187 @@ mod tests {
             "CLASS c IMPLEMENTATION.\n  METHOD m.\n  ENDMETHOD.\n",
         );
         assert_eq!(class.unwrap_err(), "line 1: class is not closed");
+    }
+
+    /// `(kind, target after the system, line)` of each edge, for a method body in class `lhc_z`.
+    fn body(body: &str) -> (Vec<Hit>, Vec<(u32, String)>) {
+        let text = format!(
+            "CLASS lhc_z DEFINITION.\n  PRIVATE SECTION.\n    DATA: mt_rows TYPE TABLE OF i, mo_util TYPE REF TO zcl_util.\n    METHODS run IMPORTING a TYPE i io_b TYPE REF TO zcl_b.\n    METHODS helper.\nENDCLASS.\nCLASS lhc_z IMPLEMENTATION.\n  METHOD run.\n{body}\n  ENDMETHOD.\nENDCLASS.\n"
+        );
+        let analysis = run("erp/zp.clas.locals_imp.abap", &text);
+        let edges = analysis
+            .edges
+            .into_iter()
+            .map(|e| {
+                (
+                    e.kind,
+                    e.target_key.replace("sap:ERP/", ""),
+                    e.start_line - 8,
+                )
+            })
+            .collect();
+        let gaps = analysis
+            .gaps
+            .into_iter()
+            .map(|g| (g.start_line - 8, g.reason))
+            .collect();
+        (edges, gaps)
+    }
+
+    type Hit = (String, String, u32);
+
+    fn hit(kind: &str, target: &str, line: u32) -> Hit {
+        (kind.into(), target.into(), line)
+    }
+
+    #[test]
+    fn attributes_and_parameters_have_types_and_are_not_tables() {
+        let (edges, gaps) = body(
+            "mo_util->one( ).\nme->mo_util->one( ).\nio_b->two( ).\nMODIFY mt_rows FROM a.\nCALL METHOD mo_util->three EXPORTING x = 1.\nCALL METHOD helper.",
+        );
+        assert_eq!(
+            edges,
+            [
+                hit("calls", "CLAS/ZCL_UTIL#ONE", 1),
+                hit("calls", "CLAS/ZCL_UTIL#ONE", 2),
+                hit("calls", "CLAS/ZCL_B#TWO", 3),
+                hit("calls", "CLAS/ZCL_UTIL#THREE", 5),
+                hit("calls", "CLAS/ZP#LHC_Z=>HELPER", 6),
+            ]
+        );
+        assert_eq!(gaps, []);
+    }
+
+    #[test]
+    fn a_declared_type_is_kept_when_a_subclass_is_assigned() {
+        let (edges, _) = body(
+            "DATA lo TYPE REF TO zcl_base.\nIF a = 1. lo = NEW zcl_x( ). ELSE. lo = NEW zcl_y( ). ENDIF.\nlo->go( ).",
+        );
+        assert_eq!(edges, [hit("calls", "CLAS/ZCL_BASE#GO", 3)]);
+    }
+
+    #[test]
+    fn select_sources_in_every_position() {
+        let (edges, gaps) = body(
+            "SELECT * FROM ( zt1 AS a INNER JOIN zt2 AS b ON a~x = b~x ) INTO TABLE @DATA(l1).\nSELECT * FROM (a) INTO TABLE @DATA(l2).\nDELETE FROM zt3 WHERE x IN ( SELECT x FROM zt4 ).\nDELETE FROM MEMORY ID 'X'.\nDELETE FROM DATABASE indx(xy) ID 'X'.",
+        );
+        assert_eq!(
+            edges,
+            [
+                hit("reads", "DATA/ZT1", 1),
+                hit("reads", "DATA/ZT2", 1),
+                hit("writes", "DATA/ZT3", 3),
+                hit("reads", "DATA/ZT4", 3),
+            ]
+        );
+        assert_eq!(gaps, [(2, "dynamic table name".to_string())]);
+    }
+
+    #[test]
+    fn each_execute_names_its_entity() {
+        let (edges, _) = body(
+            "MODIFY ENTITIES OF zr IN LOCAL MODE\nENTITY One UPDATE FIELDS ( x ) WITH y EXECUTE a1 FROM k EXECUTE a2 FROM k\nENTITY Two EXECUTE b1 FROM k.\nREAD ENTITY zr FIELDS ( x ) WITH k RESULT DATA(r).",
+        );
+        assert_eq!(
+            edges,
+            [
+                hit("writes", "DATA/ZR", 1),
+                hit("calls", "BDEF/ZR#ONE~A1", 2),
+                hit("calls", "BDEF/ZR#ONE~A2", 2),
+                hit("calls", "BDEF/ZR#TWO~B1", 3),
+                hit("reads", "DATA/ZR", 4),
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_that_leave_the_system_or_an_expression_are_gaps() {
+        let (edges, gaps) = body(
+            "CALL FUNCTION 'Z_FAR' DESTINATION a.\nzcl_f=>get( )->go( ).\nNEW zcl_n( )->go( ).",
+        );
+        assert_eq!(
+            edges,
+            [
+                hit("calls", "CLAS/ZCL_F#GET", 2),
+                hit("calls", "CLAS/ZCL_N#GO", 3),
+            ]
+        );
+        assert_eq!(
+            gaps,
+            [
+                (1, "remote function call".to_string()),
+                (2, "method call on the result of an expression".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn database_procedures_and_native_sql_do_not_break_the_file() {
+        let text = "CLASS zcl_a DEFINITION PUBLIC.\n  PUBLIC SECTION.\n    METHODS m.\n    METHODS n.\nENDCLASS.\nCLASS zcl_a IMPLEMENTATION.\n  METHOD m BY DATABASE PROCEDURE FOR HDB LANGUAGE SQLSCRIPT USING zt1 zcl_b=>f.\n    -- don't stop\n    x = select * from \"y\";\n  endmethod.\n  METHOD n.\n    EXEC SQL.\n      select a from b -- don't\n    ENDEXEC.\n    zcl_c=>go( ).\n  ENDMETHOD.\nENDCLASS.\n";
+        let analysis = run("erp/zcl_a.clas.abap", text);
+        assert_eq!(
+            edges(&analysis)
+                .into_iter()
+                .map(|e| (e.0, e.1, e.2, e.3))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "sap:ERP/CLAS/ZCL_A#M".into(),
+                    "reads".into(),
+                    "sap:ERP/DATA/ZT1".into(),
+                    7
+                ),
+                (
+                    "sap:ERP/CLAS/ZCL_A#N".into(),
+                    "calls".into(),
+                    "sap:ERP/CLAS/ZCL_C#GO".into(),
+                    15
+                ),
+            ]
+        );
+        assert_eq!(
+            fact_of(&analysis, "sap:ERP/CLAS/ZCL_A#M"),
+            Some(("method".into(), 7, 10))
+        );
+        let gaps: Vec<u32> = analysis.gaps.iter().map(|g| g.start_line).collect();
+        assert_eq!(gaps, [7, 12]);
+    }
+
+    #[test]
+    fn pragmas_are_not_names() {
+        let (edges, gaps) =
+            body("zcl_c=>go( ) ##NO_TEXT.\nSELECT * FROM zt ##DB_FEATURE INTO TABLE @DATA(x).");
+        assert_eq!(
+            edges,
+            [hit("calls", "CLAS/ZCL_C#GO", 1), hit("reads", "DATA/ZT", 2)]
+        );
+        assert_eq!(gaps, []);
+    }
+
+    #[test]
+    fn endless_templates_are_an_error() {
+        let error = analyze("ERP", "x.clas.abap", &"|{".repeat(200_000)).unwrap_err();
+        assert!(error.contains("nested too deeply"), "{error}");
+    }
+
+    #[test]
+    fn a_local_class_is_not_the_pool_whatever_its_definition_says() {
+        let text = "CLASS zcl_p DEFINITION LOCAL FRIENDS lcl_a.\nCLASS lcl_a DEFINITION FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    METHODS m.\nENDCLASS.\nCLASS lcl_a IMPLEMENTATION.\n  METHOD m.\n    zcl_p=>go( ).\n    lcl_other=>go( ).\n  ENDMETHOD.\nENDCLASS.\n";
+        let analysis = run("erp/zcl_p.clas.locals_imp.abap", text);
+        assert_eq!(analysis.facts.len(), 1);
+        assert_eq!(analysis.facts[0].key, "sap:ERP/CLAS/ZCL_P#LCL_A=>M");
+        let targets: Vec<&str> = analysis.edges.iter().map(|e| &*e.target_key).collect();
+        assert_eq!(
+            targets,
+            ["sap:ERP/CLAS/ZCL_P#GO", "sap:ERP/CLAS/ZCL_P#LCL_OTHER=>GO"]
+        );
+    }
+
+    #[test]
+    fn constructed_types_and_constants_are_not_calls() {
+        let (edges, _) = body(
+            "x = VALUE zif_t=>tt_rows( ( a = 1 ) ).\nx = CONV zif_t=>code( 1 ).\nx = VALUE #( a = zif_t=>mk-on ( b = 1 ) ).",
+        );
+        assert_eq!(edges, []);
     }
 }

@@ -56,11 +56,15 @@ impl Value {
     }
 }
 
+/// Deepest nesting that is read. The parser recurses, also outside the analyzer thread.
+const MAX_DEPTH: u32 = 128;
+
 pub fn parse(text: &str) -> Result<Value, String> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         at: 0,
         line: 1,
+        depth: 0,
     };
     parser.skip_space();
     let value = parser.value()?;
@@ -75,6 +79,7 @@ struct Parser<'a> {
     bytes: &'a [u8],
     at: usize,
     line: u32,
+    depth: u32,
 }
 
 impl Parser<'_> {
@@ -99,6 +104,10 @@ impl Parser<'_> {
 
     fn value(&mut self) -> Result<Value, String> {
         let line = self.line;
+        if self.depth == MAX_DEPTH {
+            return Err(self.error("nested too deeply"));
+        }
+        self.depth += 1;
         let kind = match self.peek() {
             Some(b'{') => {
                 self.at += 1;
@@ -115,6 +124,7 @@ impl Parser<'_> {
             }
             _ => return Err(self.error("expected a value")),
         };
+        self.depth -= 1;
         Ok(Value {
             line,
             end: self.line,
@@ -268,5 +278,11 @@ mod tests {
             "line 2: unterminated string"
         );
         assert_eq!(parse("{\"a\": 1,}").unwrap_err(), "line 1: expected a key");
+    }
+
+    #[test]
+    fn endless_nesting_is_an_error() {
+        let error = parse(&"[".repeat(1_000_000)).unwrap_err();
+        assert_eq!(error, "line 1: nested too deeply");
     }
 }

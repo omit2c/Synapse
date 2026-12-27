@@ -6,28 +6,39 @@ use crate::graph::Analysis;
 
 /// Words between `define` and the view name that are not the name.
 const DEFINE_WORDS: &[&str] = &[
-    "root", "view", "entity", "abstract", "custom", "table", "function",
+    "root",
+    "transient",
+    "view",
+    "entity",
+    "abstract",
+    "custom",
+    "table",
+    "function",
 ];
 
 /// A data definition: its SQL view annotation, its view, and what the view reads or projects.
-// ponytail: only the first `define` of a file is read, since a file holds one view. Upgrade: loop over every `define`.
+// ponytail: only the first definition of a file is read, since a file holds one. Upgrade: loop over them.
 pub fn ddls(system: &str, text: &str) -> Result<Analysis, String> {
     let tokens = lex::cds(text)?;
     let mut out = Analysis::default();
     sql_views(system, &tokens, &mut out);
-    for (at, token) in tokens.iter().enumerate() {
-        let extends = token.word("extend") || token.word("annotate");
-        if extends && tokens.get(at + 1).is_some_and(|next| next.is_word()) {
-            out.gaps.push(gap(
-                token.line,
-                "extend and annotate of CDS are not followed",
-            ));
-        }
+    let mut start = 0;
+    while tokens.get(start).is_some_and(|token| token.punct("@")) {
+        start = skip_annotation(&tokens, start);
     }
-    let Some(define) = tokens.iter().position(|token| token.word("define")) else {
+    let Some(first) = tokens.get(start) else {
         return Ok(out);
     };
-    let mut at = define + 1;
+    if first.word("extend") || first.word("annotate") {
+        out.gaps.push(gap(
+            first.line,
+            "extend and annotate of CDS are not followed",
+        ));
+        return Ok(out);
+    }
+    // `define` may be left out.
+    let mut at = start + usize::from(first.word("define"));
+    let named = at;
     let mut entity = false;
     while let Some(token) = tokens
         .get(at)
@@ -36,26 +47,24 @@ pub fn ddls(system: &str, text: &str) -> Result<Analysis, String> {
         entity |= token.word("abstract") || token.word("custom");
         at += 1;
     }
+    if at == named {
+        out.gaps
+            .push(gap(first.line, "this kind of CDS definition is not read"));
+        return Ok(out);
+    }
     let name = tokens
         .get(at)
         .filter(|token| token.is_word())
-        .ok_or_else(|| fail(tokens[define].line, "view name expected"))?;
-    let open = header(
-        system,
-        &key(system, "DATA", &name.text),
-        &tokens,
-        at + 1,
-        &mut out,
-    )?;
-    let close =
-        group_end(&tokens, open).ok_or_else(|| fail(tokens[open].line, "body is not closed"))?;
+        .ok_or_else(|| fail(first.line, "view name expected"))?;
+    let view = key(system, "DATA", &name.text);
+    relations(system, &view, &tokens, at + 1, &mut out)?;
     let kind = if entity { "cds-entity" } else { "cds-view" };
     out.facts.push(fact(
-        key(system, "DATA", &name.text),
+        view,
         kind,
         &name.text,
-        tokens[define].line,
-        tokens[close - 1].line,
+        first.line,
+        tokens.last().map_or(first.line, |token| token.line),
     ));
     Ok(out)
 }
@@ -63,6 +72,12 @@ pub fn ddls(system: &str, text: &str) -> Result<Analysis, String> {
 /// A service definition: each `expose` is an exposure of the service, and it reads its entity.
 pub fn service(system: &str, text: &str) -> Result<Analysis, String> {
     let tokens = lex::cds(text)?;
+    if let Some(extend) = tokens.iter().find(|token| token.word("extend")) {
+        return Ok(Analysis {
+            gaps: vec![gap(extend.line, "service extensions are not followed")],
+            ..Analysis::default()
+        });
+    }
     let define = definition(&tokens, "service")?;
     let name = &tokens[define + 2];
     let open = define + 3;
@@ -187,45 +202,45 @@ fn body(tokens: &[Token], open: usize) -> Result<usize, String> {
     group_end(tokens, open).ok_or_else(|| fail(tokens[open].line, "body is not closed"))
 }
 
-/// Walks the header of a data definition from `at` to its body and records what it reads,
-/// projects, associates and redirects. Returns the index of the body's `{`.
-fn header(
+/// Walks a data definition from `at` to its end and records what it reads, projects and
+/// associates. Sources stand outside the `{ }` element lists, one per branch of a union;
+/// associations and redirects may stand inside them.
+fn relations(
     system: &str,
     source: &str,
     tokens: &[Token],
     mut at: usize,
     out: &mut Analysis,
-) -> Result<usize, String> {
+) -> Result<(), String> {
+    let mut open: Vec<u32> = Vec::new();
+    let mut bodies = 0;
     while let Some(token) = tokens.get(at) {
         if token.punct("@") {
             at = skip_annotation(tokens, at);
             continue;
         }
-        if token.punct("(") || token.punct("[") {
-            at = group_end(tokens, at).ok_or_else(|| fail(token.line, "bracket is not closed"))?;
-            continue;
-        }
         if token.punct("{") {
-            return Ok(at);
+            open.push(token.line);
+            bodies += 1;
+        } else if token.punct("}") {
+            open.pop();
         }
-        let target = |from: usize| {
-            tokens
-                .get(from)
-                .filter(|next| next.is_word())
-                .map(|next| (next.line, next.text.clone()))
+        let is = |offset: usize, word: &str| tokens.get(at + offset).is_some_and(|t| t.word(word));
+        let mut link = |kind: &str, object: &str, mut from: usize| {
+            // A joined source may stand in parentheses.
+            while tokens.get(from).is_some_and(|t| t.punct("(")) {
+                from += 1;
+            }
+            if let Some(target) = tokens.get(from).filter(|t| t.is_word()) {
+                out.edges.push(edge(
+                    source,
+                    kind,
+                    key(system, object, &target.text),
+                    target.line,
+                ));
+            }
         };
-        if token.word("from") || token.word("join") {
-            if let Some((line, name)) = target(at + 1) {
-                out.edges
-                    .push(edge(source, "reads", key(system, "DATA", &name), line));
-            }
-        } else if token.word("projection") && tokens.get(at + 1).is_some_and(|next| next.word("on"))
-        {
-            if let Some((line, name)) = target(at + 2) {
-                out.edges
-                    .push(edge(source, "projects", key(system, "DATA", &name), line));
-            }
-        } else if token.word("association") || token.word("composition") {
+        if token.word("association") || token.word("composition") {
             let mut after = at + 1;
             if tokens.get(after).is_some_and(|next| next.punct("[")) {
                 after = group_end(tokens, after)
@@ -235,40 +250,57 @@ fn header(
                 .get(after)
                 .is_some_and(|next| next.word("to") || next.word("of"))
             {
-                if let Some((_, name)) = target(skip_words(tokens, after + 1)) {
+                link("associates", "DATA", skip_words(tokens, after));
+            }
+        } else if token.word("redirected") && is(1, "to") {
+            link("associates", "DATA", skip_words(tokens, at + 1));
+        } else if open.is_empty() {
+            if token.word("from") || token.word("join") {
+                link("reads", "DATA", at + 1);
+            } else if token.word("projection") && is(1, "on") {
+                link("projects", "DATA", at + 2);
+            } else if token.word("implemented") && is(1, "by") && is(2, "method") {
+                // The method of a table function, `class=>method`.
+                if let (Some(class), Some(method)) = (tokens.get(at + 3), tokens.get(at + 6)) {
                     out.edges.push(edge(
                         source,
-                        "associates",
-                        key(system, "DATA", &name),
-                        token.line,
+                        "handled-by",
+                        key(system, "CLAS", &format!("{}#{}", class.text, method.text)),
+                        class.line,
                     ));
                 }
-            }
-        } else if token.word("redirected") && tokens.get(at + 1).is_some_and(|next| next.word("to"))
-        {
-            if let Some((_, name)) = target(skip_words(tokens, at + 2)) {
-                out.edges.push(edge(
-                    source,
-                    "redirected to",
-                    key(system, "DATA", &name),
-                    token.line,
-                ));
             }
         }
         at += 1;
     }
-    Err(fail(
-        tokens.last().map_or(1, |token| token.line),
-        "definition has no body",
-    ))
+    if let Some(line) = open.first() {
+        return Err(fail(*line, "body is not closed"));
+    }
+    if bodies == 0 {
+        return Err(fail(
+            tokens.last().map_or(1, |token| token.line),
+            "definition has no body",
+        ));
+    }
+    Ok(())
 }
 
-/// Skips the words that may sit between `to` and the target: `parent`, `child`, `composition`.
+/// Skips the words that may sit between an association and its target, such as `to parent`,
+/// `of exact one to many` and `to composition child`.
 fn skip_words(tokens: &[Token], mut at: usize) -> usize {
     while tokens.get(at).is_some_and(|token| {
-        ["parent", "child", "composition"]
-            .iter()
-            .any(|word| token.word(word))
+        [
+            "to",
+            "of",
+            "exact",
+            "one",
+            "many",
+            "parent",
+            "child",
+            "composition",
+        ]
+        .iter()
+        .any(|word| token.word(word))
     }) {
         at += 1;
     }
@@ -277,7 +309,8 @@ fn skip_words(tokens: &[Token], mut at: usize) -> usize {
 
 /// Index after an annotation starting at the `@` at `at`: `@name`, then an optional `: value`.
 fn skip_annotation(tokens: &[Token], at: usize) -> usize {
-    let mut next = at + 1;
+    // `@<` annotates the element before it.
+    let mut next = at + 1 + usize::from(tokens.get(at + 1).is_some_and(|token| token.punct("<")));
     if tokens.get(next).is_some_and(|token| token.is_word()) {
         next += 1;
     }
@@ -289,6 +322,8 @@ fn skip_annotation(tokens: &[Token], at: usize) -> usize {
         Some(token) if token.punct("{") || token.punct("(") || token.punct("[") => {
             group_end(tokens, next).unwrap_or(tokens.len())
         }
+        // `#VALUE` is one enumeration value.
+        Some(token) if token.punct("#") => next + 2,
         Some(_) => next + 1,
         None => next,
     }
@@ -409,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn compositions_and_redirects_are_associations_and_redirected_edges() {
+    fn compositions_and_redirects_are_associations() {
         let text = "define view entity /acme/v_two as select from zt\n\
                     composition [0..*] of /acme/v_child as _Child\n\
                     association [1..1] to parent /acme/v_root as _Root on $projection.id = _Root.id\n\
@@ -431,7 +466,7 @@ mod tests {
         )));
         assert!(found.contains(&(
             "sap:ERP/DATA//ACME/V_TWO".into(),
-            "redirected to".into(),
+            "associates".into(),
             "sap:ERP/DATA//ACME/V_REDIRECT".into(),
             4
         )));
@@ -453,14 +488,10 @@ mod tests {
     }
 
     #[test]
-    fn extend_and_annotate_are_gaps() {
-        let analysis = ddls(
-            "ERP",
-            "extend view entity zv with x {\n}\nannotate view zv with { }\n",
-        )
-        .unwrap();
-        let gaps: Vec<u32> = analysis.gaps.iter().map(|gap| gap.start_line).collect();
-        assert_eq!(gaps, [1, 3]);
+    fn a_service_extension_is_a_gap() {
+        let analysis = service("ERP", "extend service zs with { expose zc as C; }").unwrap();
+        assert!(analysis.facts.is_empty());
+        assert_eq!(analysis.gaps.len(), 1);
     }
 
     #[test]
@@ -510,5 +541,107 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, "line 2: body is not closed");
+    }
+
+    /// `(kind, target after the system, line)` of each edge.
+    fn targets(text: &str) -> Vec<(String, String, u32)> {
+        ddls("ERP", text)
+            .unwrap()
+            .edges
+            .into_iter()
+            .map(|e| {
+                (
+                    e.kind,
+                    e.target_key.replace("sap:ERP/DATA/", ""),
+                    e.start_line,
+                )
+            })
+            .collect()
+    }
+
+    fn hit(kind: &str, target: &str, line: u32) -> (String, String, u32) {
+        (kind.into(), target.into(), line)
+    }
+
+    #[test]
+    fn the_body_and_later_branches_are_read() {
+        let text = "define view entity A as projection on B {\n  key id,\n  _C : redirected to composition child C,\n  _P : redirected to parent P,\n  @UI: { hidden: true } _Q : redirected to Q\n}";
+        assert_eq!(
+            targets(text),
+            [
+                hit("projects", "B", 1),
+                hit("associates", "C", 3),
+                hit("associates", "P", 4),
+                hit("associates", "Q", 5),
+            ]
+        );
+        let text = "define view entity U as select from t1 { x }\nunion all select from t2 { x }\nwhere x = 1";
+        assert_eq!(
+            targets(text),
+            [hit("reads", "T1", 1), hit("reads", "T2", 2)]
+        );
+        assert_eq!(ddls("ERP", text).unwrap().facts[0].end_line, 3);
+    }
+
+    #[test]
+    fn associations_in_every_notation() {
+        let text = "define custom entity E {\n  key id : abap.int4;\n  _a : association [0..1] to parent A on 1 = 1;\n  _b : composition of exact one to many B;\n  _c : association of many to one C on 1 = 1;\n}";
+        assert_eq!(
+            targets(text),
+            [
+                hit("associates", "A", 3),
+                hit("associates", "B", 4),
+                hit("associates", "C", 5),
+            ]
+        );
+    }
+
+    #[test]
+    fn define_is_optional_and_other_forms_keep_their_names() {
+        for (text, kind) in [
+            ("view entity X as select from t { a }", "cds-view"),
+            ("define view X as select from t { a }", "cds-view"),
+            (
+                "define transient view entity X as projection on t { a }",
+                "cds-view",
+            ),
+            (
+                "define table function X returns { a : b; } implemented by method zcl_x=>get;",
+                "cds-view",
+            ),
+            ("define root abstract entity X { a : b; }", "cds-entity"),
+        ] {
+            let facts = ddls("ERP", text).unwrap().facts;
+            assert_eq!(
+                (facts[0].name.as_str(), facts[0].kind.as_str()),
+                ("X", kind),
+                "{text}"
+            );
+        }
+        let function =
+            "define table function X returns { a : b; }\nimplemented by method zcl_x=>get;";
+        assert_eq!(
+            ddls("ERP", function).unwrap().edges[0].target_key,
+            "sap:ERP/CLAS/ZCL_X#GET"
+        );
+    }
+
+    #[test]
+    fn a_form_that_is_not_read_is_a_gap() {
+        for text in [
+            "define type X : abap.int4;",
+            "extend view entity X with { a }",
+            "annotate view X with { }",
+        ] {
+            let analysis = ddls("ERP", text).unwrap();
+            assert!(analysis.facts.is_empty(), "{text}");
+            assert_eq!(analysis.gaps.len(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn dashes_and_escaped_quotes() {
+        let text = "@EndUserText.label: 'Agent\\'s'\ndefine view entity A as select from t -- the agent's\n{ a }";
+        assert_eq!(targets(text), [hit("reads", "T", 2)]);
     }
 }
