@@ -1,8 +1,40 @@
 # Synapse
 
-Run `cargo test --locked --offline` to check the local evidence lookup.
+[![Rust checks](https://github.com/omit2c/Synapse/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/omit2c/Synapse/actions/workflows/rust.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-467666)](LICENSE)
 
-The caller supplies an authorized checkout and its current snapshot. The lookup
-returns exact symbol matches sorted by relative path and one-based start line.
-A mismatched snapshot returns StaleSnapshot. The library does not read a project
-or provide a server at this milestone.
+**Where does checkout happen, and what breaks if I change it?**
+
+Synapse is a local-first code navigation project for developers and coding agents. The goal is to index a codebase once, then answer questions like this with a short path through the relevant functions, contracts and tests. A new session should be able to pick up that path and check whether the code has changed.
+
+![Design study of a checkout flow. The order service connects to payment, order storage and a receipt worker.](docs/assets/neural.png)
+
+*Explorer design study using fictional data. The interactive explorer is planned.*
+
+## What works today
+
+The [Rust library](src/lib.rs) looks up an exact symbol in a set of source locations supplied by the caller. It isolates working trees, rejects stale snapshot requests and returns unique locations ordered by path and line. The caller is responsible for authorization.
+
+This is an early development snapshot. Automatic indexing, the CLI, MCP integration and the web interface are on the [roadmap](docs/roadmap.md).
+
+## Try the lookup
+
+With Rust and Cargo installed, run the integration tests offline.
+
+```sh
+git clone https://github.com/omit2c/Synapse.git
+cd Synapse
+cargo test --locked --offline --test scope
+```
+
+The [four tests](tests/scope.rs) cover two worktrees containing the same symbol, stale requests, obsolete rows and duplicate locations. To inspect just the worktree case, run `cargo test --locked --offline isolates_worktrees`.
+
+## Where this is going
+
+- **For developers** — Follow a feature from a UI action to its implementation. The first examples cover React and an offline SAP Fiori, OData and RAP flow.
+- **For agents** — Ask for context within a token budget, then expand individual source ranges. Carry verified findings between Codex and Claude Code sessions.
+- **For teams** — Connect contracts across repositories and see when separate tasks affect the same dependency. Sharing will be optional.
+
+We plan to measure token use and answer accuracy against ordinary repository search before publishing savings claims.
+
+[Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Report a vulnerability](SECURITY.md) · [MIT license](LICENSE)

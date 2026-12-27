@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest a workflow or a code relationship Synapse should understand.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: What question are you trying to answer about your code?
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: What would a useful result look like?
+      description: Use fictional examples. Mention any misleading matches to avoid.
+    validations:
+      required: true

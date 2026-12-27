@@ -1,0 +1,26 @@
+name: Bug report
+description: Reproduce an unexpected result with synthetic data.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove private data. Use a private security report for suspected vulnerabilities.
+  - type: input
+    id: environment
+    attributes:
+      label: Commit, operating system and Rust version
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Minimal reproduction
+      description: Include the command or test and fictional inputs.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you expect and what happened?
+    validations:
+      required: true
