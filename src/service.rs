@@ -1,7 +1,7 @@
 use std::fmt::Display;
 use std::fs::{self, OpenOptions, TryLockError};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
@@ -12,9 +12,12 @@ use axum::response::Response;
 use axum::Router;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
 use crate::auth;
+use crate::graph;
+use crate::query::{self, Handles};
 use crate::registry::{RegisterError, Registry, ResolveError};
 
 const LOCK_FILE: &str = "service.lock";
@@ -25,6 +28,8 @@ const UNAUTHORIZED: &str = "unauthorized\n";
 const FORBIDDEN: &str = "forbidden\n";
 const NOT_FOUND: &str = "not found\n";
 const INTERNAL: &str = "internal error\n";
+const HANDLE_TTL: Duration = Duration::from_secs(60 * 60);
+const HANDLE_LIMIT: usize = 10_000;
 
 #[derive(Serialize, Deserialize)]
 struct ServiceInfo {
@@ -34,6 +39,7 @@ struct ServiceInfo {
 pub struct AppState {
     registry: Registry,
     port: u16,
+    handles: Mutex<Handles>,
 }
 
 /// The port of a running service, or None. Trusted only while its lock is held.
@@ -110,6 +116,7 @@ async fn serve(registry: Registry, port: u16) -> Result<(), String> {
         .with_state(Arc::new(AppState {
             registry,
             port: bound,
+            handles: Mutex::new(Handles::new(HANDLE_TTL, HANDLE_LIMIT)),
         }));
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -173,33 +180,52 @@ async fn respond(app: &AppState, request: Request) -> Response {
     }
 
     let path = parts.uri.path();
+    // The principal scopes query handles. It is derived here and never read from the request.
+    let mut principal = String::new();
     if path == "/api" || path.starts_with("/api/") {
-        let bearer = headers
+        let token = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .is_some_and(|token| auth::bearer_matches(app.registry.state_dir(), token));
-        if !bearer {
-            let session = match session_cookie(headers) {
+            .and_then(|value| value.strip_prefix("Bearer "));
+        if token.is_some_and(|token| auth::bearer_matches(app.registry.state_dir(), token)) {
+            principal = principal_of("bearer", token.unwrap_or_default());
+        } else {
+            let session = session_cookie(headers);
+            let valid = match session {
                 Some(token) => match app.registry.session_is_valid(token) {
                     Ok(valid) => valid,
                     Err(error) => return internal(error),
                 },
                 None => false,
             };
-            if !session {
+            if !valid {
                 return text(StatusCode::UNAUTHORIZED, UNAUTHORIZED);
             }
             let read_only = parts.method == Method::GET || parts.method == Method::HEAD;
             if !read_only && !headers.contains_key(header::ORIGIN) {
                 return text(StatusCode::FORBIDDEN, FORBIDDEN);
             }
+            principal = principal_of("session", session.unwrap_or_default());
         }
     }
-    route(app, &parts, body).await
+    route(app, &parts, body, &principal).await
 }
 
-async fn route(app: &AppState, parts: &Parts, body: Body) -> Response {
+/// A digest of the credential or session that authenticated the request. Resetting either
+/// changes it, so the handles it made stop working.
+fn principal_of(kind: &str, token: &str) -> String {
+    graph::hex(&Sha256::digest(format!("{kind}\0{token}")))
+}
+
+async fn route(app: &AppState, parts: &Parts, body: Body, principal: &str) -> Response {
+    if parts.method == Method::GET && query::is_route(parts.uri.path()) {
+        let reply = query::answer(&app.registry, &app.handles, principal, &parts.uri);
+        return Response::builder()
+            .status(StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(reply.body))
+            .expect("valid response");
+    }
     let Ok(Query(query)) = Query::<Params>::try_from_uri(&parts.uri) else {
         return reason(StatusCode::BAD_REQUEST, "invalid query string");
     };

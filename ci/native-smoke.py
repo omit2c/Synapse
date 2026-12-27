@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Smoke test for a built synapse binary: init, serve, indexing to ready, an edit
 producing a new snapshot, authenticated status, 401 without a credential, restart
-and clean shutdown. Standard library only.
+and clean shutdown. Also runs find --json and an MCP tools/call against the running service. Standard library only.
 
 Usage: native-smoke.py BINARY [STATE_DIR]
 Without STATE_DIR a fresh temporary directory is used and removed afterwards.
@@ -71,6 +71,40 @@ def request(port, path, bearer=None):
         connection.close()
 
 
+def query_smoke(binary, state, source):
+    answer = json.loads(cli(binary, state, "find", "README", "--path", source, "--json"))
+    keys = [item["key"] for item in answer.get("items", [])]
+    if "README.md" not in keys:
+        fail(f"find --json did not list README.md: {keys}")
+
+
+def mcp_smoke(binary, state, source):
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "find", "arguments": {"q": "README", "path": source}},
+        },
+    ]
+    result = subprocess.run(
+        [binary, "--state-dir", state, "mcp"],
+        input="".join(json.dumps(request) + "\n" for request in requests),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    replies = {reply["id"]: reply for reply in map(json.loads, result.stdout.splitlines()) if "id" in reply}
+    call = replies.get(2)
+    if call is None or call["result"]["isError"]:
+        fail(f"MCP tools/call find failed: {result.stdout.strip()} {result.stderr.strip()}")
+    keys = [item["key"] for item in json.loads(call["result"]["content"][0]["text"]).get("items", [])]
+    if "README.md" not in keys:
+        fail(f"MCP find did not list README.md: {keys}")
+
+
 def stop(process, state):
     if WINDOWS:
         process.send_signal(signal.CTRL_BREAK_EVENT)
@@ -125,7 +159,7 @@ def check_index(binary, state, source):
         stop(process, state)
 
 
-def check_running(binary, state):
+def check_running(binary, state, source):
     process, port = start(binary, state)
     try:
         with open(os.path.join(state, "credential"), encoding="utf-8") as handle:
@@ -139,6 +173,8 @@ def check_running(binary, state):
         checkouts = json.loads(body)["checkouts"]
         if not any(entry["workspace"] == "smoke" for entry in checkouts):
             fail("registered checkout is missing from authenticated status")
+        query_smoke(binary, state, source)
+        mcp_smoke(binary, state, source)
     finally:
         stop(process, state)
 
@@ -157,9 +193,9 @@ def main():
             handle.write("# smoke\n")
         cli(binary, state, "init", source, "--workspace", "smoke")
         check_index(binary, state, source)
-        check_running(binary, state)
-        check_running(binary, state)
-        print("smoke ok: init, indexing and edit, serve, authenticated status, 401 without credential, restart, clean shutdown")
+        check_running(binary, state, source)
+        check_running(binary, state, source)
+        print("smoke ok: init, indexing and edit, serve, authenticated status, 401 without credential, find --json, MCP tools/call, restart, clean shutdown")
     finally:
         shutil.rmtree(source, ignore_errors=True)
         if created:
