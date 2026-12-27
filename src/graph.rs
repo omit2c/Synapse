@@ -55,7 +55,8 @@ pub struct Location {
 pub struct Link {
     pub path: String,
     pub edge: Edge,
-    pub resolved: bool,
+    /// Keys of the facts the edge reaches. None is a gap, several are ambiguous.
+    pub targets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -207,37 +208,62 @@ impl Registry {
         rows.collect()
     }
 
-    /// Edges whose source is `key`. `resolved` means the target key has a fact.
+    /// Edges whose source is `key`.
     pub fn edges_from(&self, checkout: &str, key: &str) -> rusqlite::Result<Vec<Link>> {
-        self.links(checkout, "source_key", key)
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        links(&tx, checkout, "source_key", key)
     }
 
-    /// Edges whose target is `key`. `resolved` means the target key has a fact.
+    /// Edges that reach `key`, directly or through modules that forward its name.
     pub fn edges_to(&self, checkout: &str, key: &str) -> rusqlite::Result<Vec<Link>> {
-        self.links(checkout, "target_key", key)
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut out = Vec::new();
+        for alias in aliases(&tx, checkout, key)? {
+            out.extend(links(&tx, checkout, "target_key", &alias)?);
+        }
+        out.sort_by(|a, b| {
+            (&a.path, a.edge.start_line, &a.edge.kind).cmp(&(
+                &b.path,
+                b.edge.start_line,
+                &b.edge.kind,
+            ))
+        });
+        Ok(out)
     }
 
-    fn links(&self, checkout: &str, column: &str, key: &str) -> rusqlite::Result<Vec<Link>> {
+    /// Facts extracted from one file, in line order.
+    pub fn facts(&self, checkout: &str, path: &str) -> rusqlite::Result<Vec<Fact>> {
         let conn = self.conn();
-        // `column` is one of two constants chosen by the callers above.
-        let sql = format!(
-            "SELECT e.path, e.source_key, e.kind, e.target_key, e.start_line, e.end_line, \
-             EXISTS (SELECT 1 FROM fact f WHERE f.checkout_id = e.checkout_id AND f.key = e.target_key) \
-             FROM edge e WHERE e.checkout_id = ?1 AND e.{column} = ?2 \
-             ORDER BY e.path, e.start_line, e.kind"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![checkout, key], |row| {
-            Ok(Link {
-                path: row.get(0)?,
-                edge: Edge {
-                    source_key: row.get(1)?,
-                    kind: row.get(2)?,
-                    target_key: row.get(3)?,
-                    start_line: row.get(4)?,
-                    end_line: row.get(5)?,
-                },
-                resolved: row.get(6)?,
+        let mut stmt = conn.prepare(
+            "SELECT key, kind, name, start_line, end_line FROM fact \
+             WHERE checkout_id = ?1 AND path = ?2 ORDER BY start_line, key",
+        )?;
+        let rows = stmt.query_map([checkout, path], |row| {
+            Ok(Fact {
+                key: row.get(0)?,
+                kind: row.get(1)?,
+                name: row.get(2)?,
+                start_line: row.get(3)?,
+                end_line: row.get(4)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Gaps an analyzer reported in one file, in line order.
+    pub fn gaps(&self, checkout: &str, path: &str) -> rusqlite::Result<Vec<Gap>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT start_line, end_line, reason FROM gap \
+             WHERE checkout_id = ?1 AND path = ?2 ORDER BY start_line, reason",
+        )?;
+        let rows = stmt.query_map([checkout, path], |row| {
+            Ok(Gap {
+                start_line: row.get(0)?,
+                end_line: row.get(1)?,
+                reason: row.get(2)?,
             })
         })?;
         rows.collect()
@@ -362,6 +388,121 @@ impl Registry {
         tx.execute("DELETE FROM file WHERE checkout_id = ?1", [checkout])?;
         tx.commit()
     }
+}
+
+fn links(
+    conn: &Connection,
+    checkout: &str,
+    column: &str,
+    key: &str,
+) -> rusqlite::Result<Vec<Link>> {
+    // `column` is one of two constants chosen by the callers above.
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT path, source_key, kind, target_key, start_line, end_line FROM edge \
+         WHERE checkout_id = ?1 AND {column} = ?2 ORDER BY path, start_line, kind, target_key"
+    ))?;
+    let edges = stmt
+        .query_map([checkout, key], |row| {
+            Ok((
+                row.get(0)?,
+                Edge {
+                    source_key: row.get(1)?,
+                    kind: row.get(2)?,
+                    target_key: row.get(3)?,
+                    start_line: row.get(4)?,
+                    end_line: row.get(5)?,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<(String, Edge)>>>()?;
+    edges
+        .into_iter()
+        .map(|(path, edge)| {
+            Ok(Link {
+                path,
+                targets: resolve(conn, checkout, &edge.target_key)?,
+                edge,
+            })
+        })
+        .collect()
+}
+
+// ponytail: chains of forwarding modules are followed this many modules wide. Raise it if a real project needs more.
+const FORWARD_LIMIT: usize = 256;
+
+fn defined(conn: &Connection, checkout: &str, key: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM fact WHERE checkout_id = ?1 AND key = ?2)")?
+        .query_row([checkout, key], |row| row.get(0))
+}
+
+/// `MODULE#NAME` split, when the name can come from another module. `export *` leaves out `default`.
+fn forwardable(key: &str) -> Option<(&str, &str)> {
+    key.split_once('#').filter(|(_, name)| *name != "default")
+}
+
+/// Keys of the facts `key` stands for: its own, else the nearest ones its module forwards to.
+fn resolve(conn: &Connection, checkout: &str, key: &str) -> rusqlite::Result<Vec<String>> {
+    if defined(conn, checkout, key)? {
+        return Ok(vec![key.to_string()]);
+    }
+    let Some((module, name)) = forwardable(key) else {
+        return Ok(Vec::new());
+    };
+    let mut forwards = conn.prepare_cached(
+        "SELECT target_key FROM edge WHERE checkout_id = ?1 AND source_key = ?2 \
+         AND kind = 'forwards' ORDER BY target_key",
+    )?;
+    let mut modules = vec![module.to_string()];
+    let mut found = Vec::new();
+    let mut next = 0;
+    while next < modules.len() && modules.len() < FORWARD_LIMIT {
+        let targets = forwards
+            .query_map([checkout, &modules[next]], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        next += 1;
+        for target in targets {
+            if modules.contains(&target) {
+                continue;
+            }
+            let key = format!("{target}#{name}");
+            if defined(conn, checkout, &key)? {
+                found.push(key);
+            } else {
+                modules.push(target);
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    Ok(found)
+}
+
+/// `key` and every key that resolves to it through forwarding modules.
+fn aliases(conn: &Connection, checkout: &str, key: &str) -> rusqlite::Result<Vec<String>> {
+    let mut keys = vec![key.to_string()];
+    let Some((_, name)) = forwardable(key) else {
+        return Ok(keys);
+    };
+    let mut forwarders = conn.prepare_cached(
+        "SELECT source_key FROM edge WHERE checkout_id = ?1 AND target_key = ?2 \
+         AND kind = 'forwards' ORDER BY source_key",
+    )?;
+    let mut next = 0;
+    while next < keys.len() && keys.len() < FORWARD_LIMIT {
+        let module = keys[next].split('#').next().unwrap_or_default().to_string();
+        next += 1;
+        let sources = forwarders
+            .query_map([checkout, &module], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        for source in sources {
+            let alias = format!("{source}#{name}");
+            // A module's own definition wins over what it forwards.
+            if !keys.contains(&alias) && !defined(conn, checkout, &alias)? {
+                keys.push(alias);
+            }
+        }
+    }
+    Ok(keys)
 }
 
 fn location_row(row: &rusqlite::Row) -> rusqlite::Result<Location> {

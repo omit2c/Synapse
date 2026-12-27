@@ -1,0 +1,10 @@
+{
+  // Settings for the fictional shop fixture.
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@api/*": ["api/*"],
+      "@orders": ["orders/index.ts"],
+    },
+  },
+}
