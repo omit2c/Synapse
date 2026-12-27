@@ -1,5 +1,5 @@
-// The line plan: stations in columns, and one line per station that branches to what it uses. Pure
-// functions of the answer: the same answer gives the same plan.
+// The line plan: stations in columns, and one line per station that branches to what it uses. The
+// same answer gives the same plan.
 
 import type { Gap, Group, Link, MapBody, Node, Answer, Unresolved } from "./api";
 
@@ -52,6 +52,8 @@ export function fileOf(at: string): string {
   return at.slice(0, at.lastIndexOf(":"));
 }
 
+/** Fitting stops here: a plan that needs less is cut off instead, so its names stay readable. */
+export const FIT_MIN = 0.55;
 export const STATION_HEIGHT = 48;
 const PASSAGE = 10;
 const ROW_GAP = 20;
@@ -63,10 +65,19 @@ const BACK_PORT = 13;
 type Draft = Omit<Station, "x" | "y" | "w">;
 type DraftLine = Omit<Line, "points" | "main">;
 
-function widthOf({ label, meta }: Draft, large: boolean): number {
-  // An estimate for a system font at 13 and 11 px. A name that is wider ends in dots. A large plan is
-  // seen from further away, where names take more of the card.
-  return Math.round(Math.min(280, Math.max(112, Math.max(label.length * (large ? 10 : 7.3), meta.length * 6) + 58)));
+const pen = document.createElement("canvas").getContext("2d");
+
+/** The system font differs from computer to computer, so the text is measured, not guessed. */
+function measure(text: string, font: string): number {
+  if (!pen) return text.length * 8;
+  pen.font = `${font} ${getComputedStyle(document.body).fontFamily}`;
+  return pen.measureText(text).width;
+}
+
+/** Wide enough for the name at the smallest size a plan is fitted to, where names take more of the card. */
+function widthOf({ label, meta }: Draft): number {
+  const name = measure(label, "500 13px");
+  return Math.ceil(Math.min(280, Math.max(112, name / FIT_MIN + 20, name + 58, measure(meta, "11px") + 58)));
 }
 
 /**
@@ -192,7 +203,7 @@ function settle(ids: number[], slots: Slot[], wanted: (id: number) => number) {
 }
 
 function plan(view: string, drafts: Draft[], links: DraftLine[], given?: number[]): Model {
-  const stations: Station[] = drafts.map((draft) => ({ ...draft, x: 0, y: 0, w: widthOf(draft, drafts.length > 24) }));
+  const stations: Station[] = drafts.map((draft) => ({ ...draft, x: 0, y: 0, w: widthOf(draft) }));
   const lines = links.filter((line) => line.from !== line.to);
   const linked = stations.map((_, at) => at).filter((at) => given || lines.some((line) => line.from === at || line.to === at));
   const position = new Map(linked.map((at, k) => [at, k]));

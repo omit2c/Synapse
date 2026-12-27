@@ -305,8 +305,8 @@ test("stations keep readable names, do not overlap, and the page does not scroll
       const label = page.locator(".label").getByText(name, { exact: true });
       await expect(label).toBeInViewport({ ratio: 0.99 });
       const shown = await label.evaluate((node) => {
-        const scale = node.getBoundingClientRect().height / (node as HTMLElement).offsetHeight;
-        return { size: parseFloat(getComputedStyle(node).fontSize) * scale, cut: node.scrollWidth > node.clientWidth };
+        const style = getComputedStyle(node);
+        return { size: parseFloat(style.fontSize) * parseFloat(style.getPropertyValue("--k")), cut: node.scrollWidth > node.clientWidth };
       });
       expect(shown.size, `${name} at ${size.width}`).toBeGreaterThanOrEqual(12.9);
       expect(shown.cut, `${name} is cut at ${size.width}`).toBe(false);

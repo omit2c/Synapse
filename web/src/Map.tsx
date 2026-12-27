@@ -3,7 +3,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import { Icon } from "./icons";
-import { pathOf, STATION_HEIGHT, type Line, type Model, type Point, type Station } from "./layout";
+import { FIT_MIN, pathOf, STATION_HEIGHT, type Line, type Model, type Point, type Station } from "./layout";
 
 type View = { k: number; x: number; y: number };
 
@@ -16,8 +16,6 @@ type Props = {
 
 const MIN = 0.3;
 const MAX = 2;
-/** Fitting stops here: a plan that needs less is cut off instead, so its names stay readable. */
-const FIT_MIN = 0.55;
 const edgeOf = (w: number) => (w < 480 ? 16 : 40);
 /** Room for the buttons and the key. */
 const FOOT = 64;
