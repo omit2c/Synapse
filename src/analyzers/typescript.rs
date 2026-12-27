@@ -1,8 +1,9 @@
 //! TypeScript and TSX analysis. Targets are lexical: they come from this file and the nearest
 //! `tsconfig.json`, and the graph decides whether they exist. See `docs/analyzers/react.md`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tree_sitter::{Language, Node, Parser};
 use tree_sitter_typescript::{LANGUAGE_TSX, LANGUAGE_TYPESCRIPT};
@@ -11,6 +12,7 @@ use crate::graph::{hex, Analysis, Edge, Fact, Gap};
 use crate::index::Analyzer;
 
 const STAMP: &str = "typescript/1";
+const PACKAGE: &str = "package.json";
 
 /// Deepest syntax tree that is analyzed. The walk recurses, so this bounds its stack.
 const MAX_DEPTH: u32 = 1000;
@@ -191,12 +193,25 @@ const ASSET_EXTS: &[&str] = &[
     "webm",
 ];
 
-/// Reads TypeScript and TSX. `configs` holds the settings of each tsconfig.json directory, set
-/// by [`Analyzer::configure`].
+/// Reads TypeScript and TSX. [`Analyzer::configure`] sets what it knows of the project.
 #[derive(Default)]
 pub struct TypeScript {
-    /// None for a tsconfig.json that cannot be read: its aliases are unknown.
+    /// The settings of each tsconfig.json directory. None for one that cannot be read: its aliases
+    /// are unknown.
     configs: BTreeMap<String, Option<Settings>>,
+    /// The packages of this checkout by name. None for a name that several package.json have.
+    packages: BTreeMap<String, Option<Package>>,
+}
+
+/// A package.json of this checkout.
+#[derive(Debug, PartialEq)]
+struct Package {
+    dir: String,
+    /// Each exported subpath, such as `.` or `./*`, with its source file relative to the checkout,
+    /// or the reason why that is not clear.
+    entries: Vec<(String, Result<String, &'static str>)>,
+    /// True without `exports`: other subpaths are then files in the package.
+    open: bool,
 }
 
 /// The settings of a tsconfig.json that this analyzer uses: `baseUrl` and `paths`.
@@ -219,8 +234,8 @@ struct Raw {
 impl Analyzer for TypeScript {
     fn stamp(&self) -> String {
         // Hashed because it is stored with every file.
-        let configs = format!("{:?}", self.configs);
-        format!("{STAMP} {}", hex(&Sha256::digest(configs)))
+        let project = format!("{:?} {:?}", self.configs, self.packages);
+        format!("{STAMP} {}", hex(&Sha256::digest(project)))
     }
 
     fn accepts(&self, path: &str) -> bool {
@@ -279,12 +294,27 @@ impl Analyzer for TypeScript {
 
     fn configures(&self, path: &str) -> bool {
         let name = basename(path);
-        name.starts_with("tsconfig") && name.ends_with(".json")
+        name == PACKAGE || (name.starts_with("tsconfig") && name.ends_with(".json"))
     }
 
-    fn configure(&self, files: &[(String, Vec<u8>)]) -> Option<Box<dyn Analyzer>> {
+    fn configure(&self, files: &[(String, Vec<u8>)], paths: &[&str]) -> Option<Box<dyn Analyzer>> {
+        let modules: BTreeSet<String> = paths
+            .iter()
+            .filter(|path| self.accepts(path))
+            .map(|path| module_key(path))
+            .collect();
+        let mut packages = BTreeMap::new();
+        for (path, bytes) in files.iter().filter(|(path, _)| basename(path) == PACKAGE) {
+            if let Some((name, package)) = package(parent_dir(path), bytes, &modules) {
+                packages
+                    .entry(name)
+                    .and_modify(|known| *known = None)
+                    .or_insert(Some(package));
+            }
+        }
         let raw: BTreeMap<String, Option<Raw>> = files
             .iter()
+            .filter(|(path, _)| basename(path) != PACKAGE)
             .map(|(path, bytes)| (path.clone(), parse_raw(bytes)))
             .collect();
         let configs = raw
@@ -293,7 +323,7 @@ impl Analyzer for TypeScript {
             .filter(|path| basename(path) == "tsconfig.json")
             .map(|path| (parent_dir(path).to_string(), resolve(path, &raw, 0)))
             .collect();
-        Some(Box::new(TypeScript { configs }))
+        Some(Box::new(TypeScript { configs, packages }))
     }
 }
 
@@ -311,39 +341,144 @@ impl TypeScript {
             dir = parent_dir(dir);
         }
     }
+
+    /// The target of a specifier that names a package: of this checkout, else an external one.
+    fn package_target(&self, spec: &str) -> Option<Target> {
+        let slash = if spec.starts_with('@') { 1 } else { 0 };
+        let (name, rest) = match spec.match_indices('/').nth(slash) {
+            Some((at, _)) => spec.split_at(at),
+            None => (spec, ""),
+        };
+        let Some(package) = self.packages.get(name) else {
+            return Some(Target::Package(format!("npm:{spec}")));
+        };
+        if is_asset(rest) {
+            return None;
+        }
+        let unclear = |why: String| Some(Target::Unclear(why));
+        let Some(package) = package else {
+            return unclear(format!(
+                "is unclear: several package.json have the name `{name}`"
+            ));
+        };
+        let file = format!("{}/{PACKAGE}", package.dir);
+        let file = file.trim_start_matches('/');
+        match best_pattern(&package.entries, &format!(".{rest}")) {
+            Some((Ok(path), captured)) => match normalize("", &path.replace('*', &captured)) {
+                Some(path) => module_target(&path),
+                None => Some(Target::Outside),
+            },
+            Some((Err(why), _)) => unclear(format!("is unclear: {file} {why}")),
+            None if package.open => module_target(&normalize(&package.dir, &rest[1..])?),
+            None => unclear(format!("is not among the exports of {file}")),
+        }
+    }
+}
+
+/// The value of the pattern that fits `spec`, and what its `*` stands for. The longest prefix
+/// wins, and an exact pattern beats any wildcard.
+fn best_pattern<'a, T>(patterns: &'a [(String, T)], spec: &str) -> Option<(&'a T, String)> {
+    let mut best: Option<(usize, String, &T)> = None;
+    for (pattern, value) in patterns {
+        let (rank, captured) = match pattern.split_once('*') {
+            Some((head, tail)) => {
+                if spec.len() < head.len() + tail.len()
+                    || !spec.starts_with(head)
+                    || !spec.ends_with(tail)
+                {
+                    continue;
+                }
+                let captured = &spec[head.len()..spec.len() - tail.len()];
+                (head.len(), captured.to_string())
+            }
+            None if pattern.as_str() == spec => (usize::MAX, String::new()),
+            None => continue,
+        };
+        if best.as_ref().is_none_or(|(current, _, _)| rank > *current) {
+            best = Some((rank, captured, value));
+        }
+    }
+    best.map(|(_, captured, value)| (value, captured))
+}
+
+/// The name of a package.json and what it says about source files. None without a name.
+fn package(dir: &str, bytes: &[u8], modules: &BTreeSet<String>) -> Option<(String, Package)> {
+    let json: Value = serde_json::from_slice(bytes).ok()?;
+    let name = json.get("name")?.as_str()?.to_string();
+    let entry = |targets: &[&str]| source_of(dir, targets, modules);
+    let entries = match json.get("exports") {
+        // Without `exports`, the package has one entry and its other files are open.
+        None | Some(Value::Null) => {
+            let mut targets: Vec<&str> = ["source", "types", "typings", "module", "main"]
+                .iter()
+                .filter_map(|field| json.get(field)?.as_str())
+                .collect();
+            if targets.is_empty() {
+                targets.push("index");
+            }
+            vec![(".".to_string(), entry(&targets))]
+        }
+        Some(Value::Object(map)) if map.keys().any(|key| key.starts_with('.')) => map
+            .iter()
+            .map(|(subpath, value)| (subpath.clone(), entry(&leaves(value))))
+            .collect(),
+        Some(value) => vec![(".".to_string(), entry(&leaves(value)))],
+    };
+    let package = Package {
+        dir: dir.to_string(),
+        open: json.get("exports").is_none_or(Value::is_null),
+        entries,
+    };
+    Some((name, package))
+}
+
+/// Every path in a target of `exports`, whatever its condition.
+fn leaves(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(path) => vec![path],
+        Value::Array(list) => list.iter().flat_map(leaves).collect(),
+        Value::Object(map) => map.values().flat_map(leaves).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The one of `targets` that is a source file, relative to the checkout. The others are usually
+/// build output. A `.d.ts` file only counts when there is no other.
+// ponytail: build output is not mapped back to its source, so a package that names only `dist` is a gap. Upgrade path: `outDir` and `rootDir` of its tsconfig.json.
+fn source_of(
+    dir: &str,
+    targets: &[&str],
+    modules: &BTreeSet<String>,
+) -> Result<String, &'static str> {
+    let exists = |target: &String| match target.split_once('*') {
+        Some((head, _)) => {
+            let head = format!("ts:{head}");
+            let next = modules.range(head.clone()..).next();
+            next.is_some_and(|module| module.starts_with(&head))
+        }
+        None => modules.contains(&module_key(target)),
+    };
+    let mut found: Vec<String> = targets
+        .iter()
+        .filter_map(|target| normalize(dir, target))
+        .filter(exists)
+        .collect();
+    if found.iter().any(|target| !target.ends_with(".d.ts")) {
+        found.retain(|target| !target.ends_with(".d.ts"));
+    }
+    found.sort_by_key(|target| module_key(target));
+    found.dedup_by_key(|target| module_key(target));
+    match found.len() {
+        0 => Err("names no TypeScript file of this checkout for it"),
+        1 => Ok(found.remove(0)),
+        _ => Err("names several source files for it"),
+    }
 }
 
 impl Settings {
     /// None when no pattern matches. Some(None) when the matching target leaves the checkout.
-    /// The longest prefix wins, and an exact pattern beats any wildcard.
     fn alias(&self, spec: &str) -> Option<Option<String>> {
-        let mut best: Option<(usize, String, &Option<String>)> = None;
-        for (pattern, target) in &self.paths {
-            let (rank, captured) = match pattern.split_once('*') {
-                Some((head, tail)) => {
-                    if spec.len() < head.len() + tail.len()
-                        || !spec.starts_with(head)
-                        || !spec.ends_with(tail)
-                    {
-                        continue;
-                    }
-                    (
-                        head.len(),
-                        spec[head.len()..spec.len() - tail.len()].to_string(),
-                    )
-                }
-                None if pattern.as_str() == spec => (usize::MAX, String::new()),
-                None => continue,
-            };
-            let better = match &best {
-                None => true,
-                Some((current, _, _)) => rank > *current,
-            };
-            if better {
-                best = Some((rank, captured, target));
-            }
-        }
-        let (_, captured, target) = best?;
+        let (target, captured) = best_pattern(&self.paths, spec)?;
         Some(
             target
                 .as_ref()
@@ -816,12 +951,12 @@ fn first_error(node: Node<'_>) -> Option<Node<'_>> {
 enum Target {
     /// A module of this checkout, by `ts:` key.
     Module(String),
-    /// A package, by `npm:` key.
+    /// A package from outside this checkout, by `npm:` key.
     Package(String),
     /// A relative or alias path that leaves the checkout.
     Outside,
-    /// An alias whose tsconfig.json cannot be read.
-    Broken,
+    /// An alias or a package of this checkout whose file is not clear, with the reason.
+    Unclear(String),
 }
 
 #[derive(Clone)]
@@ -1331,11 +1466,8 @@ impl Walk<'_> {
             Some(Target::Outside) => {
                 self.gap(at, format!("import of `{spec}` leaves the checkout"));
             }
-            Some(Target::Broken) => {
-                self.gap(
-                    at,
-                    format!("import of `{spec}` needs tsconfig.json, which cannot be read"),
-                );
+            Some(Target::Unclear(why)) => {
+                self.gap(at, format!("import of `{spec}` {why}"));
             }
         }
     }
@@ -1352,10 +1484,12 @@ impl Walk<'_> {
             });
         }
         match self.ts.settings_for(self.file) {
-            None => Some(Target::Package(format!("npm:{spec}"))),
-            Some(None) => Some(Target::Broken),
+            None => self.ts.package_target(spec),
+            Some(None) => Some(Target::Unclear(
+                "needs tsconfig.json, which cannot be read".to_string(),
+            )),
             Some(Some(settings)) => match settings.alias(spec) {
-                None => Some(Target::Package(format!("npm:{spec}"))),
+                None => self.ts.package_target(spec),
                 Some(None) => Some(Target::Outside),
                 Some(Some(path)) => module_target(&path),
             },
@@ -2082,7 +2216,7 @@ mod tests {
             .iter()
             .map(|(path, text)| ((*path).to_string(), text.as_bytes().to_vec()))
             .collect();
-        TypeScript::default().configure(&files).unwrap()
+        TypeScript::default().configure(&files, &[]).unwrap()
     }
 
     #[test]
@@ -2307,6 +2441,98 @@ import d from \"@other\";
     }
 
     #[test]
+    fn a_package_of_the_checkout_leads_to_its_source_file() {
+        let files = [
+            (
+                "packages/price/package.json",
+                r#"{ "name": "@shop/price", "exports": {
+                    ".": { "source": "./src/index.ts", "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+                    "./*": { "source": "./src/*.js", "default": "./dist/*.js" },
+                    "./tax/*": { "default": "./dist/tax/*.js" },
+                    "./both": { "import": "./src/a.ts", "require": "./src/b.ts" },
+                    "./hidden": null
+                } }"#,
+            ),
+            (
+                "packages/plain/package.json",
+                r#"{ "name": "plain", "main": "lib/main.js", "types": "./types.d.ts" }"#,
+            ),
+            ("packages/bare/package.json", r#"{ "name": "bare" }"#),
+            (
+                "packages/built/package.json",
+                r#"{ "name": "built", "main": "./dist/index.js" }"#,
+            ),
+            (
+                "packages/sugar/package.json",
+                r#"{ "name": "sugar", "exports": ["./main.ts"] }"#,
+            ),
+            ("one/package.json", r#"{ "name": "twice" }"#),
+            ("two/package.json", r#"{ "name": "twice" }"#),
+            ("broken/package.json", "{ nope"),
+        ];
+        let files: Vec<(String, Vec<u8>)> = files
+            .iter()
+            .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec()))
+            .collect();
+        let paths = [
+            "packages/bare/index.tsx",
+            "packages/plain/lib/main.ts",
+            "packages/plain/types.d.ts",
+            "packages/price/src/a.ts",
+            "packages/price/src/b.ts",
+            "packages/price/src/index.ts",
+            "packages/sugar/main.ts",
+        ];
+        let analyzer = TypeScript::default().configure(&files, &paths).unwrap();
+        let source = "\
+import { total } from \"@shop/price\";
+import \"@shop/price/round\";
+import \"@shop/price/tax/rate\";
+import \"@shop/price/both\";
+import \"@shop/price/hidden\";
+import \"@shop/price/theme.css\";
+import \"plain\";
+import \"plain/lib/extra\";
+import \"bare\";
+import \"built\";
+import \"sugar\";
+import \"sugar/other\";
+import \"twice\";
+import \"@shop/other\";
+import \"react/jsx-runtime\";
+export const sum = () => total();
+";
+        let analysis = analyzer.analyze("web/x.ts", source.as_bytes()).unwrap();
+        assert_eq!(
+            edges(&analysis),
+            [
+                "calls ts:web/x#sum -> ts:packages/price/src#total @16",
+                "imports ts:web/x -> npm:@shop/other @14",
+                "imports ts:web/x -> npm:react/jsx-runtime @15",
+                "imports ts:web/x -> ts:packages/bare @9",
+                "imports ts:web/x -> ts:packages/plain/lib/extra @8",
+                "imports ts:web/x -> ts:packages/plain/lib/main @7",
+                "imports ts:web/x -> ts:packages/price/src @1",
+                "imports ts:web/x -> ts:packages/price/src/round @2",
+                "imports ts:web/x -> ts:packages/sugar/main @11",
+            ]
+        );
+        let none = "names no TypeScript file of this checkout for it";
+        let price = "is unclear: packages/price/package.json";
+        assert_eq!(
+            gaps(&analysis),
+            [
+                format!("3: import of `@shop/price/tax/rate` {price} {none}"),
+                format!("4: import of `@shop/price/both` {price} names several source files for it"),
+                format!("5: import of `@shop/price/hidden` {price} {none}"),
+                format!("10: import of `built` is unclear: packages/built/package.json {none}"),
+                "12: import of `sugar/other` is not among the exports of packages/sugar/package.json".into(),
+                "13: import of `twice` is unclear: several package.json have the name `twice`".into(),
+            ]
+        );
+    }
+
+    #[test]
     fn unreadable_tsconfig_gaps_its_aliases_instead_of_guessing() {
         let analyzer = with_tsconfig(&[("tsconfig.json", "{ bad json")]);
         let analysis = analyzer
@@ -2509,7 +2735,8 @@ test.only(\"b\", () => {});
         let analyzer = TypeScript::default();
         assert!(analyzer.configures("tsconfig.base.json"));
         assert!(analyzer.configures("web/tsconfig.json"));
-        assert!(!analyzer.configures("web/package.json"));
+        assert!(analyzer.configures("web/package.json"));
+        assert!(!analyzer.configures("web/package-lock.json"));
         // Only tsconfig.json applies to a directory by itself.
         let analyzer = with_tsconfig(&[(
             "tsconfig.base.json",

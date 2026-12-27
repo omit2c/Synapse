@@ -15,7 +15,7 @@ Every key starts with `ts:` and the file path without its code extension and wit
 | `ts:web/src/form#Owner.member` | A class or object-literal member that is a function. |
 | `ts:web/src/form#default` | The default export. |
 | `ts:web/src/form#test:TITLE` | A test with a literal title. |
-| `npm:react` | A package. |
+| `npm:react` | A package from outside the checkout. |
 
 ## What is followed
 
@@ -31,7 +31,8 @@ Edges start at the smallest enclosing fact. Nested functions are not facts, so t
 
 - A relative specifier is joined with the file's folder. A specifier that leaves the checkout is a gap.
 - A specifier matching `paths` in the nearest `tsconfig.json` uses the longest matching pattern and its first target. `baseUrl` anchors those targets, and a relative `extends` is followed to any file named `tsconfig*.json`. Comments and trailing commas are allowed.
-- Anything else is a package.
+- A specifier that starts with the `name` of a `package.json` in the checkout leads to that package's source. Its `exports` are read with exact subpaths, `*` patterns and nested conditions. The conditions are not chosen between: Synapse takes the one target that is a TypeScript file in the checkout, since the others are usually build output. Without `exports`, the same goes for `source`, `types`, `typings`, `module` and `main`, or `index` if none is set, and any other subpath is a file in the package.
+- Anything else is an external package.
 - Imports of files that are never code, such as `./form.css` or `./logo.svg`, give no edge and no gap.
 
 Targets are lexical. Whether a target exists is for the graph to decide: a missing one shows as unresolved, and a name forwarded through a barrel is found through its `forwards` edges.
@@ -45,12 +46,13 @@ A gap is recorded where the analyzer cannot be sure of a target. It is never gue
 - A call or `new` of a name bound nowhere, other than a known global such as `fetch`, `console` or `describe`.
 - A JSX component, uppercase and bound nowhere.
 - An import that leaves the checkout, or an alias whose `tsconfig.json` cannot be read.
+- An import of a package in the checkout that names no TypeScript file for it, such as only `dist/index.js`, or several different ones. The same goes for a subpath that is not exported, and for a name that several `package.json` have.
 
 A file with a syntax error, or nested deeper than 1000 levels, is not analyzed. The indexer keeps its last good facts as stale.
 
 ## Known limits
 
-- A package of the same repository, imported by its package name, is treated as external unless `paths` maps it. Synapse does not read workspaces or `exports` in `package.json`, so uses across such packages are missing from an impact.
+- A package of the checkout is recognized by its name alone. Synapse does not check that the importing project depends on it or that it belongs to the same workspace. Build output is not traced back to its source, and `imports` in `package.json` is not read.
 - An import that relies on `baseUrl` alone, such as `components/button`, is treated as a package.
 - Only the first target of a `paths` pattern is used, and `extends` from a package or as a list is ignored.
 - An import of a default or renamed export leads to the export, and its `exports` edge leads on to the definition. A member called through one, such as `client.submit()` after `export { client } from "./api"`, stays unresolved.

@@ -713,7 +713,7 @@ impl Analyzer for Configured {
         path == "toy.conf"
     }
 
-    fn configure(&self, files: &[(String, Vec<u8>)]) -> Option<Box<dyn Analyzer>> {
+    fn configure(&self, files: &[(String, Vec<u8>)], _paths: &[&str]) -> Option<Box<dyn Analyzer>> {
         let (_, source) = files.first()?;
         let prefix = String::from_utf8_lossy(source).trim().to_string();
         Some(Box::new(Configured(prefix)))
