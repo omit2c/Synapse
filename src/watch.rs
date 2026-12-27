@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use notify::event::{Flag, ModifyKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::analyzers;
 use crate::index::{self, reconcile, Analyzer, Mode};
 use crate::registry::{Checkout, Registry};
 
@@ -42,8 +43,7 @@ pub fn spawn(state_dir: PathBuf) {
         };
         let mut indexer = Indexer {
             registry,
-            // ponytail: no analyzers ship yet, so the index is a file inventory. WP04 and WP05 add them here.
-            analyzers: Vec::new(),
+            analyzers: analyzers::all(),
             watcher,
             events,
             watched: HashSet::new(),
