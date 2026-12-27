@@ -1,7 +1,7 @@
 // The page: the address holds the view, the outline and the map show the same data, and the detail
 // panel shows the selection. Everything the service returns is shown as text.
 
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import {
   ApiError,
   get,
@@ -18,19 +18,22 @@ import {
 } from "./api";
 import { fileModel, fileOf, folderModel, parentOf, shortName, traceModel, type Model, type Trace } from "./layout";
 import { fileSections, folderSections, Outline, pickerSections, reachLines, traceSections, type Row, type Section } from "./Outline";
-import { DetailPanel, PRIMARY, type Block, type Detail } from "./Source";
-
-const MapView = lazy(() => import("./Map"));
+import { DetailPanel, type Block, type Detail } from "./Source";
+import { Icon } from "./icons";
+import MapView from "./Map";
 
 const RELOADED = "The code changed. This view was reloaded.";
 
 // Class lists that repeat in this file.
-const BANNER = "m-0 flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-rule px-5 py-2 text-[13px] text-muted";
-const CENTER = "mx-auto grid max-w-[560px] content-start items-start justify-items-start gap-3 overflow-auto px-5 py-7";
-const STAGE = "relative grid min-h-0 max-tablet:grid-cols-[minmax(0,1fr)] max-tablet:grid-rows-[45%_minmax(0,1fr)] max-tablet:[grid-template-areas:'map'_'outline']";
-const STAGE_CLOSED = "grid-cols-[300px_minmax(0,1fr)] [grid-template-areas:'outline_map']";
-const STAGE_OPEN = "grid-cols-[300px_minmax(0,1fr)_420px] max-desk:grid-cols-[280px_minmax(0,1fr)_360px] [grid-template-areas:'outline_map_detail']";
-const DETAIL = "detail min-h-0 min-w-0 overflow-auto border-l border-rule bg-panel [grid-area:detail] max-tablet:absolute max-tablet:inset-x-0 max-tablet:bottom-0 max-tablet:z-[3] max-tablet:max-h-[62%] max-tablet:border-t max-tablet:border-l-0 max-tablet:shadow-[0_-12px_30px_rgba(0,0,0,0.5)]";
+const NOTICE = "m-0 rounded-lg bg-tint px-3 py-2 text-[13px]";
+const CENTER = "mx-auto grid h-full w-full max-w-[520px] content-center justify-items-start gap-4 overflow-auto px-5 py-10";
+const STAGE = "relative grid h-full min-h-0 grid-rows-[auto_minmax(0,1fr)] max-tablet:grid-cols-[minmax(0,1fr)] max-tablet:grid-rows-[auto_45%_minmax(0,1fr)] max-tablet:[grid-template-areas:'head'_'map'_'outline']";
+const STAGE_CLOSED = "grid-cols-[320px_minmax(0,1fr)] [grid-template-areas:'head_map'_'outline_map']";
+const STAGE_OPEN = "grid-cols-[320px_minmax(0,1fr)_420px] max-desk:grid-cols-[280px_minmax(0,1fr)_360px] [grid-template-areas:'head_map_detail'_'outline_map_detail']";
+const DETAIL = "detail min-h-0 min-w-0 overflow-auto border-l border-rule bg-panel [grid-area:detail] max-tablet:absolute max-tablet:inset-x-0 max-tablet:bottom-0 max-tablet:z-[3] max-tablet:max-h-[48%] max-tablet:rounded-t-xl max-tablet:border-l-0 max-tablet:shadow-[0_-8px_32px_rgba(18,21,30,0.16)]";
+const WORDMARK = "text-[17px]/none font-semibold tracking-[-0.02em]";
+const CRUMB = "not-first:before:mr-1 not-first:before:text-muted not-first:before:content-['/']";
+const CRUMB_LINK = "text-muted no-underline [overflow-wrap:anywhere] hover:text-ink hover:underline underline-offset-3 aria-[current=page]:font-medium aria-[current=page]:text-ink";
 
 type View = { c: string | null; in: string; at: string | null; trace: string | null };
 
@@ -565,8 +568,6 @@ export function App() {
     { label: current ? nameOf(current.root) : "", path: "" },
     ...crumbParts.map((part, index) => ({ label: part, path: crumbParts.slice(0, index + 1).join("/") })),
   ];
-  const pointerHint = "Drag to orbit · scroll to zoom · click selects · double click enters";
-
   const registered = (checkout: Checkout) => {
     setAdding(false);
     setStatus((previous) => (previous ? { ...previous, checkouts: [...previous.checkouts.filter((c) => c.id !== checkout.id), { ...checkout, index: null }] } : previous));
@@ -577,112 +578,119 @@ export function App() {
   const signedOut = problem === "signed-out";
   const showRegister = !signedOut && status !== null && (checkouts.length === 0 || adding);
 
-  return (
-    <div className="grid h-full grid-rows-[auto_minmax(0,1fr)]">
-      <header className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-rule px-5 py-3 max-phone:px-3.5 max-phone:py-2.5">
-        <span className="mr-auto font-serif text-[30px]/none tracking-[-0.04em] max-phone:text-[26px]">Synapse</span>
-        {current && !signedOut && (
-          <div className="relative min-w-0 max-w-[420px] flex-[1_1_240px] max-phone:max-w-none max-phone:basis-full">
-            <input
-              ref={searchRef}
-              className="w-full rounded-md border border-rule bg-field px-2.5 py-[7px]"
-              type="search"
-              role="combobox"
-              aria-label="Find a fact or path"
-              aria-autocomplete="list"
-              aria-expanded={hits.length > 0}
-              aria-controls="results"
-              aria-activedescendant={hits.length > 0 ? `result-${active}` : undefined}
-              placeholder="Find a fact or path"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              onKeyDown={onSearchKey}
-            />
-            {hits.length > 0 && (
-              <ul className="absolute top-full right-0 left-0 z-[5] mt-1 max-h-[50vh] overflow-auto rounded-md border border-rule bg-panel p-1" role="listbox" id="results" aria-label="Search results">
-                {hits.map((hit, index) => (
-                  <li
-                    key={hit.handle}
-                    id={`result-${index}`}
-                    className="block cursor-pointer rounded border-l-2 border-transparent px-2 py-1.5 hover:bg-white/[0.04] aria-selected:border-l-accent aria-selected:bg-[rgba(255,164,82,0.12)]"
-                    role="option"
-                    aria-selected={index === active}
-                    onMouseDown={(event) => {
-                      event.preventDefault();
-                      choose(hit);
-                    }}
-                  >
-                    <span className="block font-medium">{shortName(hit.key)}</span>
-                    <span className="block text-[12px] text-muted">
-                      {hit.kind} · {hit.at}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-            {found && hits.length === 0 && <p className="absolute top-full right-0 left-0 z-[5] m-0 mt-1 rounded-md border border-rule bg-panel px-3 py-2 text-muted">{found.note}</p>}
-          </div>
-        )}
-        {checkouts.length > 1 && current && (
-          <select
-            aria-label="Checkout"
-            className="rounded-md border border-rule bg-field px-2 py-1.5"
-            value={current.id}
-            onChange={(event) => navigate({ c: event.target.value, in: "", at: null, trace: null })}
-          >
-            {checkouts.map((checkout) => (
-              <option key={checkout.id} value={checkout.id}>
-                {nameOf(checkout.root)} · {checkout.workspace}
-              </option>
-            ))}
-          </select>
-        )}
-        {failedCount > 0 && (
-          <button type="button" className="text-accent-ink" onClick={() => setFailedOpen(true)}>
-            {failedCount} {failedCount === 1 ? "file" : "files"} failed
-          </button>
-        )}
-        {!signedOut && (
-          <button type="button" onClick={() => setAdding(true)}>
-            Add folder
-          </button>
-        )}
-      </header>
-      {current?.index?.state === "indexing" && (
-        <div className={BANNER}>
-          <span>
-            Indexing {current.index.done} of {current.index.total} files
-          </span>
-          <progress className="w-[180px] accent-accent" value={current.index.done} max={Math.max(current.index.total, 1)} />
-        </div>
-      )}
-      {current?.index?.state === "failed" && <p className={BANNER}>Indexing failed: {current.index.error}</p>}
-      {current && !current.index && !signedOut && <p className={BANNER}>Waiting for the first index pass.</p>}
-      {problem && !signedOut && <p className={BANNER}>{problem}</p>}
+  const signedIn = !signedOut && status !== null && !showRegister && current;
 
+  return (
+    <div className="h-full">
       {signedOut && (
         <main className={CENTER}>
-          <p>Signed out. Run <code className="font-mono text-[12.5px]/[1.6] text-code-ink">synapse login</code> and open the link it prints.</p>
+          <span className={WORDMARK}>Synapse</span>
+          <p className="m-0">Signed out. Run <code className="rounded bg-tint px-1.5 py-0.5 font-mono text-[13px]">synapse login</code> and open the link it prints.</p>
         </main>
       )}
-      {!signedOut && status === null && !problem && <main className={CENTER}><p className="text-muted">Loading.</p></main>}
+      {!signedOut && status === null && (
+        <main className={CENTER}>
+          <span className={WORDMARK}>Synapse</span>
+          <p className="m-0 text-muted">{problem ?? "Loading."}</p>
+        </main>
+      )}
       {showRegister && (
         <main className={CENTER}>
-          {checkouts.length === 0 && <p className="text-muted">No folder is registered yet.</p>}
-          <Register onDone={registered} onCancel={checkouts.length > 0 ? () => setAdding(false) : undefined} />
+          <span className={WORDMARK}>Synapse</span>
+          {problem && <p className={NOTICE}>{problem}</p>}
+          <Register first={checkouts.length === 0} onDone={registered} onCancel={checkouts.length > 0 ? () => setAdding(false) : undefined} />
         </main>
       )}
-      {!signedOut && status !== null && !showRegister && current && (
+      {signedIn && (
         <div className={`${STAGE} ${detail ? STAGE_OPEN : STAGE_CLOSED}`}>
-          <div className="min-h-0 min-w-0 overflow-auto border-r border-rule px-[18px] pt-4 pb-10 [grid-area:outline] max-tablet:border-t max-tablet:border-r-0 max-tablet:px-4 max-tablet:pt-3.5 max-phone:px-3.5">
+          <header className="grid gap-3 border-r border-rule px-4 pt-4 pb-3 [grid-area:head] max-tablet:border-r-0 max-tablet:border-b">
+            <div className="flex min-h-8 items-center gap-2">
+              <span className={`${WORDMARK} mr-auto`}>Synapse</span>
+              {checkouts.length > 1 && (
+                <select
+                  aria-label="Checkout"
+                  className="min-w-0 max-w-[160px] rounded-lg border border-rule bg-panel px-2 py-1.5 text-[13px] hover:border-ink"
+                  value={current.id}
+                  onChange={(event) => navigate({ c: event.target.value, in: "", at: null, trace: null })}
+                >
+                  {checkouts.map((checkout) => (
+                    <option key={checkout.id} value={checkout.id}>
+                      {nameOf(checkout.root)} · {checkout.workspace}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button type="button" className="grid size-8 shrink-0 place-items-center rounded-lg border border-rule hover:border-ink" aria-label="Add folder" title="Add folder" onClick={() => setAdding(true)}>
+                <Icon name="plus" />
+              </button>
+            </div>
+            <div className="relative min-w-0">
+              <Icon name="search" className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted" />
+              <input
+                ref={searchRef}
+                className="field pl-8.5"
+                type="search"
+                role="combobox"
+                aria-label="Find a fact or path"
+                aria-autocomplete="list"
+                aria-expanded={hits.length > 0}
+                aria-controls="results"
+                aria-activedescendant={hits.length > 0 ? `result-${active}` : undefined}
+                placeholder="Find a fact or path"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={onSearchKey}
+              />
+              {hits.length > 0 && (
+                <ul className="absolute top-full left-0 z-[5] mt-1.5 max-h-[60vh] w-[420px] max-w-[calc(100vw-32px)] overflow-auto rounded-xl bg-panel p-1.5 shadow-[0_8px_32px_rgba(18,21,30,0.18)]" role="listbox" id="results" aria-label="Search results">
+                  {hits.map((hit, index) => (
+                    <li
+                      key={hit.handle}
+                      id={`result-${index}`}
+                      className="row"
+                      role="option"
+                      aria-selected={index === active}
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        choose(hit);
+                      }}
+                    >
+                      <span className="block font-medium">{shortName(hit.key)}</span>
+                      <small>
+                        {hit.kind} · {hit.at}
+                      </small>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {found && hits.length === 0 && <p className="absolute top-full right-0 left-0 z-[5] m-0 mt-1.5 rounded-xl bg-panel px-3 py-2.5 text-muted shadow-[0_8px_32px_rgba(18,21,30,0.18)]">{found.note}</p>}
+            </div>
+            {problem && <p className={NOTICE} role="alert">{problem}</p>}
+            {current.index?.state === "indexing" && (
+              <div className={`${NOTICE} grid gap-1.5`}>
+                <span>
+                  Indexing {current.index.done} of {current.index.total} files
+                </span>
+                <progress className="h-1.5 w-full" value={current.index.done} max={Math.max(current.index.total, 1)} />
+              </div>
+            )}
+            {current.index?.state === "failed" && <p className={NOTICE}>Indexing failed: {current.index.error}</p>}
+            {!current.index && <p className={NOTICE}>Waiting for the first index pass.</p>}
+            {failedCount > 0 && (
+              <button type="button" className={`${NOTICE} text-left hover:underline underline-offset-3`} onClick={() => setFailedOpen(true)}>
+                {failedCount} {failedCount === 1 ? "file" : "files"} failed
+              </button>
+            )}
+          </header>
+          <div className="min-h-0 min-w-0 overflow-auto border-r border-rule px-4 pt-1 pb-10 [grid-area:outline] max-tablet:border-t max-tablet:border-r-0 max-tablet:pt-3">
             <nav aria-label="Breadcrumb">
-              <ol className="mb-3 flex flex-wrap gap-x-1 gap-y-0.5 text-[13px] text-muted">
+              <ol className="mb-4 flex flex-wrap gap-x-1 gap-y-0.5 px-2.5 text-[13px] text-muted">
                 {crumbs.map((crumb, index) => {
                   const last = index === crumbs.length - 1 && !view.at;
                   return (
-                    <li key={`${index}-${crumb.path}`} className="not-first:before:mr-1.5 not-first:before:text-dim not-first:before:content-['/']">
+                    <li key={`${index}-${crumb.path}`} className={CRUMB}>
                       <a
-                        className="text-muted no-underline [overflow-wrap:anywhere] aria-[current=page]:text-ink"
+                        className={CRUMB_LINK}
                         href={hashOf({ c: view.c, in: crumb.path, at: null, trace: null })}
                         aria-current={last ? "page" : undefined}
                         onClick={(event) => {
@@ -697,15 +705,15 @@ export function App() {
                   );
                 })}
                 {view.at && content?.facts.has(view.at) && (
-                  <li className="not-first:before:mr-1.5 not-first:before:text-dim not-first:before:content-['/']">
-                    <a className="text-muted no-underline [overflow-wrap:anywhere] aria-[current=page]:text-ink" href={hashOf(view)} aria-current="page" onClick={(event) => event.preventDefault()}>
+                  <li className={CRUMB}>
+                    <a className={CRUMB_LINK} href={hashOf(view)} aria-current="page" onClick={(event) => event.preventDefault()}>
                       {shortName(view.at)}
                     </a>
                   </li>
                 )}
               </ol>
             </nav>
-            {notice && <p className="m-0 mb-3 rounded-md border border-[rgba(255,164,82,0.4)] px-2.5 py-2 text-[13px] text-accent-ink" role="status">{notice}</p>}
+            {notice && <p className={`${NOTICE} mb-3`} role="status">{notice}</p>}
             {loadError && <p className="text-error" role="alert">{loadError}</p>}
             {!content && !loadError && <p className="text-muted">Loading the map.</p>}
             {content && (
@@ -721,10 +729,7 @@ export function App() {
             )}
           </div>
           <div className="relative min-h-0 min-w-0 overflow-hidden [grid-area:map]">
-            <Suspense fallback={<p className="absolute top-3 left-4 text-[13px] text-muted">Loading the map.</p>}>
-              <MapView model={content?.model ?? null} selected={view.at} fitSignal={fitSignal} onPick={onPick} />
-            </Suspense>
-            <p className="pointer-events-none absolute right-4 bottom-4 m-0 text-[12px] text-muted max-tablet:hidden">{pointerHint}</p>
+            <MapView model={content?.model ?? null} selected={view.at} fitSignal={fitSignal} onPick={onPick} />
           </div>
           {detail && (
             <aside className={DETAIL} aria-label="Details">
@@ -753,7 +758,7 @@ export function App() {
   );
 }
 
-function Register({ onDone, onCancel }: { onDone(checkout: Checkout): void; onCancel?(): void }) {
+function Register({ first, onDone, onCancel }: { first: boolean; onDone(checkout: Checkout): void; onCancel?(): void }) {
   const [root, setRoot] = useState("");
   const [workspace, setWorkspace] = useState("main");
   const [error, setError] = useState<string | null>(null);
@@ -773,14 +778,16 @@ function Register({ onDone, onCancel }: { onDone(checkout: Checkout): void; onCa
   };
 
   return (
-    <section className="register">
-      <h2 className="my-[0.83em] text-[21px] font-bold">Add a folder</h2>
-      <p className="text-muted">Synapse indexes a folder on this computer. It does not run the project.</p>
-      <form className="grid max-w-[460px] gap-3" onSubmit={submit}>
-        <label className="grid gap-1 text-[13px] text-muted">
+    <section className="w-full">
+      <h2 className="mb-1 text-[22px]/[1.25] font-semibold tracking-[-0.02em]">Add a folder</h2>
+      <p className="mt-0 mb-5 text-muted">
+        {first && "No folder is registered yet. "}Synapse indexes a folder on this computer. It does not run the project.
+      </p>
+      <form className="grid gap-4" onSubmit={submit}>
+        <label className="grid gap-1.5 text-[13px] font-medium">
           Folder
           <input
-            className="rounded-md border border-rule bg-field px-2.5 py-2 text-[14px] text-ink"
+            className="field text-[14px] font-normal"
             value={root}
             onChange={(event) => setRoot(event.target.value)}
             placeholder="/path/to/project"
@@ -790,17 +797,17 @@ function Register({ onDone, onCancel }: { onDone(checkout: Checkout): void; onCa
             autoFocus
           />
         </label>
-        <label className="grid gap-1 text-[13px] text-muted">
+        <label className="grid gap-1.5 text-[13px] font-medium">
           Workspace
-          <input className="rounded-md border border-rule bg-field px-2.5 py-2 text-[14px] text-ink" value={workspace} onChange={(event) => setWorkspace(event.target.value)} autoComplete="off" spellCheck={false} />
+          <input className="field text-[14px] font-normal" value={workspace} onChange={(event) => setWorkspace(event.target.value)} autoComplete="off" spellCheck={false} />
         </label>
-        {error && <p className="text-error" role="alert">{error}</p>}
-        <div className="mt-1 flex flex-wrap items-center gap-x-3.5 gap-y-2">
-          <button type="submit" className={PRIMARY} disabled={sending}>
+        {error && <p className="m-0 text-error" role="alert">{error}</p>}
+        <div className="mt-1 flex flex-wrap items-center gap-2">
+          <button type="submit" className="primary" disabled={sending}>
             Register
           </button>
           {onCancel && (
-            <button type="button" onClick={onCancel}>
+            <button type="button" className="secondary" onClick={onCancel}>
               Cancel
             </button>
           )}

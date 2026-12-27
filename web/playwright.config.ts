@@ -11,7 +11,6 @@ export default defineConfig({
   use: {
     channel: "chrome",
     headless: true,
-    launchOptions: { args: ["--enable-unsafe-swiftshader"] },
     trace: "retain-on-failure",
   },
 });

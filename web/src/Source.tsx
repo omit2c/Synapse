@@ -2,17 +2,17 @@
 // or the list of files that failed to index.
 
 import type { FileError, Gap, Group, Node, Note } from "./api";
+import { Icon } from "./icons";
 import { fileOf, shortName } from "./layout";
 
 // Class lists that repeat in this file. Tailwind sees them as literal strings, so they stay whole.
-export const PRIMARY =
-  "rounded-md bg-accent px-3.5 py-[7px] font-semibold text-[#1a1208] hover:text-[#1a1208] hover:brightness-[1.06]";
 const HEAD = "flex items-center justify-between gap-3";
-const KIND = "text-[12px] uppercase tracking-[0.04em] text-muted";
-const BODY = "px-[22px] pt-[18px] pb-10";
-const H2 = "mt-[18px] mb-1.5 font-serif text-[24px]/[1.2] [overflow-wrap:anywhere]";
-const H3 = "mt-5 mb-1.5 text-[13px] font-semibold uppercase tracking-[0.04em] text-muted";
-const PATH = "path font-mono text-[12.5px]/[1.5] [overflow-wrap:anywhere]";
+const KIND = "text-[13px] text-muted";
+const BODY = "px-5 pt-4 pb-10";
+const H2 = "mt-2 mb-3 text-[20px]/[1.3] font-semibold tracking-[-0.015em] text-balance [overflow-wrap:anywhere]";
+const H3 = "mt-7 mb-2 text-[14px] font-semibold";
+const PATH = "path font-mono text-[12.5px]/[1.6] [overflow-wrap:anywhere]";
+const NOTE = "my-1.5 text-[13px] text-muted [overflow-wrap:anywhere]";
 
 export type Block = { start: number; lines: string[] };
 
@@ -45,10 +45,10 @@ type Props = {
 
 export function CodeBlock({ block }: { block: Block }) {
   return (
-    <div className="my-2 overflow-x-auto border-y border-rule bg-code">
-      <ol className="code m-0 min-w-max list-decimal py-2.5 pr-3.5 pl-[4em] font-mono text-[12.5px]/[1.6] text-code-ink" start={block.start}>
+    <div className="my-2 overflow-x-auto rounded-lg bg-tint">
+      <ol className="code m-0 min-w-max list-decimal py-3 pr-3.5 pl-[4em] font-mono text-[12.5px]/[1.65]" start={block.start}>
         {block.lines.map((line, index) => (
-          <li key={index} className="whitespace-pre marker:text-dim">{line === "" ? " " : line}</li>
+          <li key={index} className="whitespace-pre marker:text-muted">{line === "" ? " " : line}</li>
         ))}
       </ol>
     </div>
@@ -57,8 +57,8 @@ export function CodeBlock({ block }: { block: Block }) {
 
 export function DetailPanel({ detail, onClose, onOpen, onTrace, onOpenFile, onMore }: Props) {
   const close = (
-    <button type="button" className="px-2 py-1 text-[13px] text-accent-ink" onClick={onClose}>
-      Close
+    <button type="button" className="-mr-1.5 grid size-8 place-items-center rounded-lg text-muted hover:bg-tint hover:text-ink" aria-label="Close" title="Close (Esc)" onClick={onClose}>
+      <Icon name="close" />
     </button>
   );
 
@@ -113,8 +113,8 @@ export function DetailPanel({ detail, onClose, onOpen, onTrace, onOpenFile, onMo
             <dd>{group.unresolved}</dd>
           </dl>
         )}
-        <div className="my-3.5 flex flex-wrap items-center gap-x-3.5 gap-y-2">
-          <button type="button" className={PRIMARY} onClick={onOpen}>
+        <div className="my-3.5 flex flex-wrap items-center gap-2">
+          <button type="button" className="primary" onClick={onOpen}>
             {detail.kind === "folder" ? "Open folder" : detail.kind === "file" ? "Open file" : "Open"}
           </button>
         </div>
@@ -140,18 +140,18 @@ export function DetailPanel({ detail, onClose, onOpen, onTrace, onOpenFile, onMo
       {detail.reach.length > 0 && (
         <div>
           {detail.reach.map((line, index) => (
-            <p key={index} className="my-1 text-[13px] text-accent-ink">{line}</p>
+            <p key={index} className="my-1 text-[13px] text-muted">{line}</p>
           ))}
         </div>
       )}
-      <div className="my-3.5 flex flex-wrap items-center gap-x-3.5 gap-y-2">
+      <div className="my-3.5 flex flex-wrap items-center gap-2">
         {!detail.subject && (
-        <button type="button" className={PRIMARY} onClick={() => onTrace(key)}>
+        <button type="button" className="primary" onClick={() => onTrace(key)}>
           Trace
         </button>
         )}
         {detail.tracing && (
-          <button type="button" onClick={() => onOpenFile(file, key)}>
+          <button type="button" className="secondary" onClick={() => onOpenFile(file, key)}>
             Show file
           </button>
         )}
@@ -161,7 +161,7 @@ export function DetailPanel({ detail, onClose, onOpen, onTrace, onOpenFile, onMo
       {detail.sourceError !== null && <p className="text-muted">{detail.sourceError}</p>}
       {detail.blocks?.map((block, index) => <CodeBlock key={index} block={block} />)}
       {detail.more && (
-        <button type="button" onClick={onMore}>
+        <button type="button" className="secondary" onClick={onMore}>
           Show more
         </button>
       )}
@@ -169,7 +169,7 @@ export function DetailPanel({ detail, onClose, onOpen, onTrace, onOpenFile, onMo
         <>
           <h3 className={H3}>Notes</h3>
           {detail.notes.map((note, index) => (
-            <p key={index} className="mx-0.5 my-1.5 text-[13px] text-muted">
+            <p key={index} className={NOTE}>
               {note.stale ? "Stale. " : ""}
               {note.origin}: {note.body}
             </p>
@@ -180,7 +180,7 @@ export function DetailPanel({ detail, onClose, onOpen, onTrace, onOpenFile, onMo
         <>
           <h3 className={H3}>Gaps</h3>
           {detail.gaps.map((gap, index) => (
-            <p key={index} className="mx-0.5 my-1.5 text-[13px] text-muted">
+            <p key={index} className={NOTE}>
               {gap.at}: {gap.reason}
             </p>
           ))}

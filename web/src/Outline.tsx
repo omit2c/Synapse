@@ -267,14 +267,14 @@ export function Outline({ sections, selected, settled, focus, onSelect, onOpen, 
     <div ref={list} onKeyDown={onKeyDown}>
       {sections.map((section) =>
         section.rows.length === 0 && !section.text?.length ? null : (
-          <section key={section.heading} className="first:[&>h2]:mt-0">
-            <h2 className="mt-[18px] mb-1.5 text-[13px]/[1.2] font-semibold uppercase tracking-[0.04em] text-muted">{section.heading}</h2>
+          <section key={section.heading} className="mb-6">
+            <h2 className="mb-1 px-2.5 text-[13px]/[1.4] font-medium text-muted">{section.heading}</h2>
             {section.rows.length > 0 && (
               <ul role="listbox" aria-label={section.heading}>
                 {section.rows.map((row, index) => (
                   <li
                     key={index}
-                    className="block cursor-pointer rounded-md border-l-2 border-transparent px-2.5 py-2 [overflow-wrap:anywhere] hover:bg-white/[0.04] aria-selected:border-l-accent aria-selected:bg-[rgba(255,164,82,0.1)] aria-disabled:cursor-default aria-disabled:text-muted aria-disabled:hover:bg-transparent"
+                    className="row"
                     role="option"
                     data-key={row.key}
                     aria-selected={row.key === selected}
@@ -285,18 +285,16 @@ export function Outline({ sections, selected, settled, focus, onSelect, onOpen, 
                     onDoubleClick={() => !row.disabled && onOpen(row)}
                   >
                     <span className="block font-medium">{row.title}</span>
-                    {row.meta && <span className="block text-[12px] text-muted">{row.meta}</span>}
+                    {row.meta && <small>{row.meta}</small>}
                     {shownLines(row, row.key === selected).map((line, at) => (
-                      <span className="block text-[12px] text-muted" key={at}>
-                        {line}
-                      </span>
+                      <small key={at}>{line}</small>
                     ))}
                   </li>
                 ))}
               </ul>
             )}
             {section.text?.map((line, index) => (
-              <p className="mx-0.5 my-1.5 text-[13px] text-muted" key={index}>
+              <p className="mx-2.5 my-1.5 text-[13px] text-muted [overflow-wrap:anywhere]" key={index}>
                 {line}
               </p>
             ))}

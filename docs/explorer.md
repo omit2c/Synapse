@@ -31,9 +31,14 @@ Add a folder with the form on first use, or with the `Add folder` button later. 
 
 ## Read a map
 
-- The map shows one folder: a cell for each folder and file in it. A larger cell with more arms holds more facts. Opening a file shows its facts.
-- Lines are links. A dashed line is a link that may exist: the analysis found a possible target but could not confirm it. An arrow points to the part that is used. More lines between two cells stand for more links; a crowded map draws one per pair.
-- Labels are names. A name without room is left out until you point at its cell; the outline lists them all. Selecting a fact shows its source lines and any notes.
+The map is drawn like a transit plan: small cards are the stations, and lines connect them.
+
+- The map shows one folder: a station for each folder and file in it. Opening a file shows its facts. A station with a dashed border is outside the view.
+- Lines are links. An arrow points to the part that is used, which stands to the right of what uses it where possible. A dashed line is a link that may exist: the analysis found a possible target but could not confirm it. A heavier line stands for more links. Point at a line to read what it stands for.
+- All links that leave a station the same way share one line up to where they branch.
+- Choosing a station lights its lines. In a trace it lights the way from the subject to that station. Selecting a fact also shows its source lines and any notes.
+- A crowded map shows its main lines first: the heaviest ones that connect everything, about one per station. Choosing a station shows all of its lines, and `Show all lines` shows every one. The outline always lists all links.
+- Stations without links in the view stand below the plan.
 - A gap is something the analysis could not follow. The detail panel lists gaps and the place where the evidence ends.
 
 There are three views, and the address holds the current one, so back, forward and reload work:
@@ -50,7 +55,7 @@ There are three views, and the address holds the current one, so back, forward a
 - In the outline: Arrow keys move the selection, Enter opens a folder or traces a fact, Backspace or Left Arrow goes up.
 - `f` fits the map to the view.
 - Escape closes the details panel and returns focus to the entry that opened it.
-- Drag rotates the map and the scroll wheel zooms; the Zoom in, Zoom out and Fit buttons do the same.
+- Drag moves the map; the scroll wheel, a pinch or the buttons zoom. One click chooses a station, a double click opens it.
 
 On a phone the outline sits below the map and the details open as a sheet.
 
@@ -59,7 +64,7 @@ On a phone the outline sits below the map and the details open as a sheet.
 - At most 60 entries per view. The outline says how many are left out; search finds them.
 - At most 12 places outside the view are drawn, those with the most links first.
 - Folders group entries; they are not facts. A file with nothing to show is not listed; the outline says how many.
-- Without WebGL the map falls back to a flat drawing with the same labels and the same outline.
+- A large map does not shrink until it fits: below about half size names would not be readable, so part of it starts outside the window. Drag to see it.
 
 ## Map API
 

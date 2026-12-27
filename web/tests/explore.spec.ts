@@ -76,10 +76,7 @@ test("starts clean, asks for a folder, and makes no outside requests", async ({ 
   const problems: string[] = [];
   page.on("request", (request) => origins.add(new URL(request.url()).origin));
   page.on("console", (message) => {
-    // React Three Fiber creates a THREE.Clock on start; three r188 warns about it. Not ours to change.
-    // Without a graphics card, Chrome's own renderer reports how fast it is.
-    const known = /^THREE\.Clock: This module has been deprecated|GL Driver Message \(OpenGL, Performance,/.test(message.text());
-    if ((message.type() === "error" || message.type() === "warning") && !known) problems.push(message.text());
+    if (message.type() === "error" || message.type() === "warning") problems.push(message.text());
   });
   page.on("pageerror", (error) => problems.push(error.message));
 
@@ -150,8 +147,8 @@ test("search leaves a trace, says when nothing fits, and closing the details ret
   await page.locator("#result-0").click();
   await expect(page).not.toHaveURL(/trace=/);
   await expect(page).toHaveURL(/submitOrder/);
-  // A label outside the frame is not drawn, so this one shows that the map framed the new place.
-  await expect(page.locator(".label", { hasText: "submitOrder" }).first()).toBeVisible();
+  // Shows that the map framed the new place.
+  await expect(page.locator(".label", { hasText: "submitOrder" }).first()).toBeInViewport();
 
   const chosen = page.locator('[role="option"][aria-selected="true"]');
   await expect(chosen).toBeFocused();
@@ -218,61 +215,102 @@ test("an edit to a fixture updates the view and keeps the selection", async ({ p
   await expect(page.locator("ol.code")).toHaveAttribute("start", "6");
 });
 
-test("reduced motion and no WebGL give the flat view with the same labels", async ({ page, svc }) => {
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.addInitScript(() => {
-    const original = HTMLCanvasElement.prototype.getContext;
-    HTMLCanvasElement.prototype.getContext = function (kind: string, ...rest: unknown[]) {
-      if (kind === "webgl" || kind === "webgl2" || kind === "experimental-webgl") return null;
-      return original.call(this, kind as "2d", ...(rest as []));
-    } as typeof original;
-  });
-  await signIn(page, svc);
-  const checkout = await register(page, svc, "shop");
-  await openView(page, svc, { c: checkout });
-
-  await expect(page.getByText("3D view is not available in this browser.")).toBeVisible();
-  for (const name of ["api", "legacy", "orders", "web/src/checkout"]) {
-    await expect(page.locator(".label", { hasText: name })).toBeVisible();
+test("lines run from station to station, never behind another one, and stations keep apart", async ({ page, svc }) => {
+  // A crowded folder: circles, links inside a column, and more lines than are shown at first.
+  const crowd = join(svc.work, "shop", "crowd");
+  mkdirSync(crowd);
+  for (let i = 0; i < 14; i++) {
+    const used = [1, 3, 4, 9].map((step) => (i + step) % 14);
+    const imports = used.map((k) => `import { f${k} } from "./m${k}";\n`).join("");
+    writeFileSync(join(crowd, `m${i}.ts`), `${imports}export function f${i}() {\n  ${used.map((k) => `f${k}();`).join(" ")}\n}\n`);
   }
-  await expect(page.locator("canvas")).toHaveCount(0);
+  await signIn(page, svc);
+  const shop = await register(page, svc, "shop");
+  const shipping = await register(page, svc, "shipping");
+  const views: Record<string, string>[] = [
+    { c: shop },
+    { c: shop, in: "crowd", at: "crowd/m3.ts" },
+    { c: shop, in: "crowd" },
+    { c: shipping, trace: SHIPPING_APP },
+  ];
+  for (const view of views) {
+    await openView(page, svc, view);
+    await expect(page.locator(".station").first()).toBeVisible();
+    await expect(page.locator("[data-line]").first()).toBeAttached();
+    const { wrong, lines, all } = await page.evaluate(() => {
+      const stations = [...document.querySelectorAll<HTMLElement>(".station")].map((el) => ({
+        name: el.title,
+        l: el.offsetLeft,
+        t: el.offsetTop,
+        r: el.offsetLeft + el.offsetWidth,
+        b: el.offsetTop + el.offsetHeight,
+      }));
+      const wrong: string[] = [];
+      stations.forEach((a, i) =>
+        stations.slice(i + 1).forEach((b) => {
+          if (a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b) wrong.push(`${a.name} covers ${b.name}`);
+        }),
+      );
+      const paths = [...document.querySelectorAll<SVGPathElement>("[data-line]")];
+      for (const path of paths) {
+        const length = path.getTotalLength();
+        for (let at = 0; at <= length; at += 3) {
+          const { x, y } = path.getPointAtLength(at);
+          const hit = stations.find((s) => x > s.l + 1 && x < s.r - 1 && y > s.t + 1 && y < s.b - 1);
+          if (hit) wrong.push(`line ${path.dataset.line} runs behind ${hit.name}`);
+        }
+      }
+      const button = [...document.querySelectorAll("button")].map((el) => /^Show all (\d+) lines$/.exec(el.textContent ?? "")?.[1]).find(Boolean);
+      return { wrong, lines: paths.length, all: button ? Number(button) : paths.length };
+    });
+    expect([...new Set(wrong)], JSON.stringify(view)).toEqual([]);
+    if (view.in === "crowd") {
+      expect(all).toBeGreaterThan(lines);
+      if (view.at) continue;
+      await page.getByRole("button", { name: /^Show all/ }).click();
+      await expect(page.locator("[data-line]")).toHaveCount(all);
+    }
+  }
 });
 
-test("labels do not overlap, are at least 13 px, and the page does not scroll sideways", async ({ page, svc }) => {
+test("pointing at a line says what it stands for, and a chosen station lights its way", async ({ page, svc }) => {
   await signIn(page, svc);
   const checkout = await register(page, svc, "shop");
-  const sizes = [
-    { width: 1440, height: 900 },
-    { width: 390, height: 844 },
-  ];
-  for (const size of sizes) {
+  await openView(page, svc, { c: checkout, in: SHOP_FORM, trace: SHOP_FORM_KEY });
+  await expect(page.locator(".station").first()).toBeVisible();
+
+  const point = await page.locator("[data-line='0']").evaluate((node) => {
+    const path = node as SVGPathElement;
+    const { x, y } = path.getPointAtLength(path.getTotalLength() / 2).matrixTransform(path.getScreenCTM()!);
+    return { x, y };
+  });
+  await page.mouse.move(point.x, point.y);
+  await expect(page.getByText(/^CheckoutForm uses submitOrder · calls, seen in/)).toBeVisible();
+
+  await page.locator(".station", { hasText: "post" }).click();
+  await expect(page).toHaveURL(/at=.*post/);
+  await page.mouse.move(400, 20);
+  // CheckoutForm, submitOrder, client.submit, post.
+  await expect(page.locator(".station[data-lit]")).toHaveCount(4);
+});
+
+test("stations keep readable names, do not overlap, and the page does not scroll sideways", async ({ page, svc }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await signIn(page, svc);
+  const checkout = await register(page, svc, "shop");
+  for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
     await page.setViewportSize(size);
     await openView(page, svc, { c: checkout });
-    await expect(page.locator(".label", { hasText: "web/src/checkout" })).toBeVisible();
-
-    const boxes = await page.locator(".label").evaluateAll((nodes) =>
-      nodes.map((node) => {
-        const rect = node.getBoundingClientRect();
-        return {
-          text: node.textContent,
-          size: parseFloat(getComputedStyle(node).fontSize),
-          left: rect.left,
-          top: rect.top,
-          right: rect.right,
-          bottom: rect.bottom,
-        };
-      }),
-    );
-    for (const box of boxes) expect(box.size, `${box.text} at ${size.width}`).toBeGreaterThanOrEqual(13);
-    for (let i = 0; i < boxes.length; i++) {
-      for (let j = i + 1; j < boxes.length; j++) {
-        const a = boxes[i];
-        const b = boxes[j];
-        const overlap = a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
-        expect(overlap, `${a.text} overlaps ${b.text} at ${size.width}`).toBe(false);
-      }
+    for (const name of ["api", "legacy", "orders", "web/src/checkout"]) {
+      const label = page.locator(".label").getByText(name, { exact: true });
+      await expect(label).toBeInViewport({ ratio: 0.99 });
+      const shown = await label.evaluate((node) => {
+        const scale = node.getBoundingClientRect().height / (node as HTMLElement).offsetHeight;
+        return { size: parseFloat(getComputedStyle(node).fontSize) * scale, cut: node.scrollWidth > node.clientWidth };
+      });
+      expect(shown.size, `${name} at ${size.width}`).toBeGreaterThanOrEqual(12.9);
+      expect(shown.cut, `${name} is cut at ${size.width}`).toBe(false);
     }
-
     const widths = await page.evaluate(() => ({
       scroll: document.documentElement.scrollWidth,
       client: document.documentElement.clientWidth,
