@@ -301,7 +301,11 @@ fn impact_of_the_table_reaches_the_app_through_actions_and_services() {
         &fixture,
         &handles,
         "impact",
-        &[("q", "sap:ERP/DATA/ZSHIPMENT"), ("budget", "20000")],
+        &[
+            ("q", "sap:ERP/DATA/ZSHIPMENT"),
+            ("budget", "20000"),
+            ("depth", "12"),
+        ],
     );
     assert_eq!(
         keys(&answer),
@@ -335,7 +339,11 @@ fn impact_of_a_class_goes_through_its_members() {
         &fixture,
         &handles,
         "impact",
-        &[("q", "sap:ERP/CLAS//ACME/BP_SHIPMENT"), ("budget", "20000")],
+        &[
+            ("q", "sap:ERP/CLAS//ACME/BP_SHIPMENT"),
+            ("budget", "20000"),
+            ("depth", "12"),
+        ],
     );
     let items = answer["items"].as_array().unwrap();
     let position = |key: &str| {
@@ -371,7 +379,11 @@ fn a_member_is_listed_only_when_the_walk_reaches_through_it() {
         &fixture,
         &handles,
         "impact",
-        &[("q", "ts:api/client#client"), ("budget", "20000")],
+        &[
+            ("q", "ts:api/client#client"),
+            ("depth", "12"),
+            ("budget", "20000"),
+        ],
     );
     assert_eq!(
         keys(&answer),
@@ -385,6 +397,97 @@ fn a_member_is_listed_only_when_the_walk_reaches_through_it() {
             "ts:web/src/checkout/Gaps#handlers.pay",
         ]
     );
+}
+
+/// The `files` or `mentions` of an answer as (path, lines).
+fn places(answer: &Value, name: &str) -> Vec<(String, Vec<u64>)> {
+    let rows = answer[name].as_array().cloned().unwrap_or_default();
+    rows.iter()
+        .map(|row| {
+            let lines = row["lines"].as_array().unwrap();
+            (
+                row["path"].as_str().unwrap().to_string(),
+                lines.iter().map(|line| line.as_u64().unwrap()).collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn impact_lists_every_file_that_uses_a_fact_and_where_only_its_name_stands() {
+    let fixture = Fixture::open("shop", "impact-files");
+    let _ = fs::remove_file(fixture.root.join("expected.json"));
+    // Uses the client under the name that `orders` exports it as.
+    write(
+        &fixture.root,
+        "web/src/pay.ts",
+        "import { client } from \"@orders\";\n\nexport function pay(id: string) {\n  client.cancel(id);\n}\n",
+    );
+    fixture.index();
+    let handles = handles();
+    let asked = [("q", "ts:api/client#client")];
+    let answer = ok(&fixture, &handles, "impact", &asked);
+    let place = |path: &str, lines: &[u64]| (path.to_string(), lines.to_vec());
+    let files = [
+        place("orders/index.ts", &[2]),
+        place("orders/submitOrder.ts", &[5]),
+        place("web/src/checkout/OrderTotal.tsx", &[4]),
+        place("web/src/pay.ts", &[4]),
+    ];
+    assert_eq!(places(&answer, "files"), files);
+    // `import("@api/client")` in Receipt.tsx names the module, not the constant.
+    assert!(answer.get("mentions").is_none(), "{answer}");
+    let hint = answer["hint"].as_str().unwrap();
+    assert!(hint.contains("No other file"), "{hint}");
+    assert!(hint.contains("set depth to 2"), "{hint}");
+    assert!(answer.get("limited").is_none());
+
+    // A file that no analyzer reads, and one too large to be searched.
+    write(&fixture.root, "docs/notes.txt", "one\nask the client\n");
+    write(&fixture.root, "docs/large.txt", &"client\n".repeat(400_000));
+    fixture.index();
+    let answer = ok(&fixture, &handles, "impact", &asked);
+    assert_eq!(places(&answer, "files"), files);
+    assert_eq!(places(&answer, "mentions"), [place("docs/notes.txt", &[2])]);
+    let hint = answer["hint"].as_str().unwrap();
+    assert!(hint.contains("Only docs/large.txt could not"), "{hint}");
+
+    // The files come before the details, and what a small budget cuts is counted.
+    let small = ok(&fixture, &handles, "impact", &[asked[0], ("budget", "330")]);
+    let shown = places(&small, "files").len();
+    assert!((1..=4).contains(&shown), "{small}");
+    assert_eq!(small["omitted"]["files"], 4 - shown);
+    assert_eq!(small["items"].as_array().unwrap().len(), 1);
+
+    // A deeper question gets the same list first.
+    let deep = ok(&fixture, &handles, "impact", &[asked[0], ("depth", "2")]);
+    assert_eq!(places(&deep, "files"), files);
+}
+
+#[test]
+fn a_file_that_uses_another_fact_of_the_same_name_is_no_mention() {
+    let fixture = Fixture::open("shipping", "impact-other-system");
+    let _ = fs::remove_file(fixture.root.join("expected.json"));
+    fixture.index();
+    let handles = handles();
+    let answer = ok(
+        &fixture,
+        &handles,
+        "impact",
+        &[("q", "sap:ERP/DATA/ZSHIPMENT")],
+    );
+    let files = places(&answer, "files");
+    let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "erp/#acme#bp_shipment.clas.locals_imp.abap",
+            "erp/#acme#r_shipment.bdef.asbdef",
+            "erp/#acme#r_shipment.ddls.asddls",
+        ]
+    );
+    // The CRM view reads the CRM table of that name.
+    assert!(answer.get("mentions").is_none(), "{answer}");
 }
 
 #[test]

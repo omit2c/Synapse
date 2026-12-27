@@ -66,10 +66,10 @@ enum Command {
         #[command(flatten)]
         shared: Shared,
     },
-    /// Follow the edges backward to a fact.
+    /// List every file that uses a fact, and with --depth what reaches it further back.
     Impact {
         text: String,
-        /// How many edges deep to follow, 1 to 12.
+        /// How many edges deep to follow, 1 to 12. Defaults to 1, the direct users.
         #[arg(long)]
         depth: Option<u8>,
         #[command(flatten)]

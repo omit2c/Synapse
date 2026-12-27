@@ -118,6 +118,7 @@ fn tools() -> Value {
     let snapshot =
         json!({"type": "string", "description": "The snapshot the answer must come from."});
     let depth = json!({"type": "integer", "minimum": 1, "maximum": 12, "description": "How many edges deep to follow."});
+    let impact_depth = json!({"type": "integer", "minimum": 1, "maximum": 12, "description": "How many edges deep to follow. Default 1: the direct users."});
     let subject = json!({"type": "string", "description": "A fact key, name or handle. Also `file#name` and ABAP `class=>method`."});
     let list = |description: &str| json!({"type": "array", "items": {"type": "string"}, "description": description});
     let search = |name: &str, description: &str, extra: Value| {
@@ -136,7 +137,7 @@ fn tools() -> Value {
     json!([
         search("find", "Find facts whose name or path matches the text. Returns keys, locations and handles.", json!({})),
         search("explore", "Follow the code graph forward from a fact and list what it reaches.", json!({"depth": depth.clone()})),
-        search("impact", "Follow the code graph backward from a fact and list what reaches it.", json!({"depth": depth})),
+        search("impact", "Who uses this? `files` lists every file that uses a fact directly, with the lines, and `hint` says whether a text search could find more. Set `depth` to 2 or more for indirect users.", json!({"depth": impact_depth})),
         search("context", "Find the facts a task described in words touches, with their neighbours and tests.", json!({})),
         {
             "name": "expand",

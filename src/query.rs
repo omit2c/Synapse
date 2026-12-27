@@ -4,7 +4,7 @@
 //! all send the same request and print the same body. The database lock is held while the
 //! answer is gathered, and released before it is packed or a file is read.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -22,12 +22,15 @@ use crate::budget::{self, Fitted};
 use crate::graph::{self, Link, Location, LOCATIONS};
 use crate::map;
 use crate::registry::{Checkout, Registry, ResolveError};
+use crate::uses;
 
 /// The most nodes one query may gather. Reaching it sets `limited`.
 const NODE_LIMIT: usize = 500;
 /// The most edges one node may follow. Reaching it sets `limited`.
 const EDGE_LIMIT: usize = 50;
 const DEPTH_MAX: u32 = 12;
+/// The most lines listed for one file. The rest is counted.
+const LINES_SHOWN: usize = 20;
 const BUDGET_MAX: u64 = 20_000;
 const QUERY_MAX: usize = 256;
 /// The indexer reads at most this much of a file, so an answer never reads more.
@@ -277,7 +280,9 @@ impl Request {
             .filter(|path| Path::new(path).is_absolute())
             .ok_or_else(|| reason(400, "path must be an absolute path"))?;
         let depth = match (kind, params.depth.as_deref()) {
-            (Kind::Explore | Kind::Impact, None) => DEPTH_MAX,
+            // Who uses a fact is the first question. What those users reach is asked for by depth.
+            (Kind::Impact, None) => 1,
+            (Kind::Explore, None) => DEPTH_MAX,
             (Kind::Explore | Kind::Impact, Some(text)) => match text.parse::<u32>() {
                 Ok(value) if (1..=DEPTH_MAX).contains(&value) => value,
                 _ => return Err(reason(400, "depth must be a whole number from 1 to 12")),
@@ -481,6 +486,8 @@ fn gather(
     let state = index_state(&tx, &checkout.id).map_err(internal)?;
     let within = within(&checkout.root, &search.path);
     let mut hint = None;
+    // The direct uses by file, and the search for uses that no link shows.
+    let mut uses = None;
 
     let (nodes, limited) = match search.kind {
         Kind::Find => {
@@ -530,8 +537,27 @@ fn gather(
                     } else {
                         Vec::new()
                     };
-                    walk(&tx, &checkout.id, subjects, members, dir, search.depth)
-                        .map_err(internal)?
+                    if dir == Dir::Backward {
+                        let places = uses::direct(&tx, &checkout.id, &subjects[0], &members)
+                            .map_err(internal)?;
+                        let search = uses::search(&tx, &checkout.id, &subjects[0], &places)
+                            .map_err(internal)?;
+                        uses = Some((places, search));
+                    }
+                    let (nodes, limited, deeper) =
+                        walk(&tx, &checkout.id, subjects, members, dir, search.depth)
+                            .map_err(internal)?;
+                    // One edge back is the direct users, so what lies behind them is not cut off.
+                    let whole = dir == Dir::Backward && search.depth == 1;
+                    if dir == Dir::Backward {
+                        let mut text = hint.take().map_or(String::new(), |hint| hint + " ");
+                        text += "`files` is every direct use the index found, apart from any counted in `omitted`.";
+                        if whole && deeper {
+                            text += " For indirect uses set depth to 2 or more.";
+                        }
+                        hint = Some(text);
+                    }
+                    (nodes, limited || (deeper && !whole))
                 }
                 _ => (
                     subjects
@@ -577,6 +603,39 @@ fn gather(
     }
     drop(handles_guard);
     tx.commit().map_err(internal)?;
+    drop(conn);
+
+    // The files are read after the database lock is released.
+    if let Some((places, search)) = uses {
+        let mut rows: Vec<Entry> = places
+            .iter()
+            .map(|(path, lines)| Entry::place(Part::File, path, lines))
+            .collect();
+        if let Some(search) = search {
+            let (mentions, unread) = search.run(&checkout.root);
+            let mut said = if mentions.is_empty() {
+                " No other file has the name in its text, except for other facts of that name."
+            } else {
+                " `mentions` is every other file with the name in its text, where no link was found."
+            }
+            .to_string();
+            said += &match unread.as_slice() {
+                [] => " No text search is needed.".to_string(),
+                [path] => format!(" Only {path} could not be searched."),
+                [path, rest @ ..] => {
+                    format!(" Not searched: {path} and {} more files.", rest.len())
+                }
+            };
+            hint = hint.map(|hint| hint + &said);
+            rows.extend(
+                mentions
+                    .iter()
+                    .map(|(path, lines)| Entry::place(Part::Mention, path, lines)),
+            );
+        }
+        // After the subject and before the details, so a small budget keeps the list of files.
+        entries.splice(1..1, rows);
+    }
     Ok(Gathered {
         snapshot,
         state,
@@ -653,6 +712,10 @@ enum Part {
     Unresolved,
     Gap,
     Note,
+    /// A file that uses the subject of impact.
+    File,
+    /// A file with the name of the subject in its text, and no link to it.
+    Mention,
 }
 
 struct Entry {
@@ -720,6 +783,19 @@ impl Entry {
         }
     }
 
+    fn place(part: Part, path: &str, lines: &BTreeSet<u32>) -> Entry {
+        let shown: Vec<&u32> = lines.iter().take(LINES_SHOWN).collect();
+        let mut value = json!({"path": path, "lines": shown});
+        if lines.len() > shown.len() {
+            value["more"] = json!(lines.len() - shown.len());
+        }
+        Entry {
+            part,
+            value,
+            record: None,
+        }
+    }
+
     fn note(from: usize, body: &str, origin: &str, stale: bool) -> Entry {
         let mut value = json!({"from": from, "body": body, "origin": origin});
         if stale {
@@ -740,7 +816,7 @@ fn range(path: &str, start: u32, end: u32) -> String {
 /// The body for the first `count` entries of a gathered answer. `cost` is added by the fitting.
 /// `omitted` counts what the prefix leaves out, per part.
 fn render(gathered: &Gathered, count: usize) -> Value {
-    let mut lists: [Vec<Value>; 4] = Default::default();
+    let mut lists: [Vec<Value>; 6] = Default::default();
     for entry in &gathered.entries[..count] {
         lists[entry.part as usize].push(entry.value.clone());
     }
@@ -763,8 +839,8 @@ fn render(gathered: &Gathered, count: usize) -> Value {
     if let Some(hint) = &gathered.hint {
         body.insert("hint".into(), json!(hint));
     }
-    let shown: [usize; 4] = std::array::from_fn(|slot| lists[slot].len());
-    let [items, unresolved, gaps, notes] = lists;
+    let shown: [usize; 6] = std::array::from_fn(|slot| lists[slot].len());
+    let [items, unresolved, gaps, notes, files, mentions] = lists;
     body.insert("items".into(), Value::Array(items));
     let mut omitted = Map::new();
     omitted.insert("items".into(), json!(omitted_of(Part::Item, shown[0])));
@@ -772,6 +848,8 @@ fn render(gathered: &Gathered, count: usize) -> Value {
         ("unresolved", Part::Unresolved, unresolved),
         ("gaps", Part::Gap, gaps),
         ("notes", Part::Note, notes),
+        ("files", Part::File, files),
+        ("mentions", Part::Mention, mentions),
     ] {
         if !list.is_empty() {
             body.insert(name.into(), Value::Array(list));
@@ -1106,23 +1184,7 @@ fn edges_of(
 ) -> rusqlite::Result<Vec<Link>> {
     let mut links = match dir {
         Dir::Forward => graph::links(conn, checkout, "source_key", &loc.key)?,
-        Dir::Backward => {
-            let mut found = Vec::new();
-            for alias in graph::aliases(conn, checkout, &loc.key)? {
-                found.extend(graph::links(conn, checkout, "target_key", &alias)?);
-            }
-            let mut seen = HashSet::new();
-            found.retain(|link| {
-                seen.insert((
-                    link.path.clone(),
-                    link.edge.start_line,
-                    link.edge.kind.clone(),
-                    link.edge.source_key.clone(),
-                    link.edge.target_key.clone(),
-                ))
-            });
-            found
-        }
+        Dir::Backward => uses::links_into(conn, checkout, &loc.key)?,
     };
     links.retain(|link| link.edge.kind != "forwards" && !link.edge.target_key.starts_with("npm:"));
     let child = |link: &Link| match dir {
@@ -1205,7 +1267,8 @@ fn children_of(
 }
 
 /// Breadth first from the subject, or against the edges for impact. Members of the subject start
-/// a walk of their own, and are listed only when the walk reaches through them.
+/// a walk of their own, and are listed only when the walk reaches through them. Returns the nodes,
+/// whether a cap cut them, and whether there is more below `max_depth`.
 fn walk(
     conn: &Connection,
     checkout: &str,
@@ -1213,8 +1276,9 @@ fn walk(
     members: Vec<Location>,
     dir: Dir,
     max_depth: u32,
-) -> rusqlite::Result<(Vec<Node>, bool)> {
+) -> rusqlite::Result<(Vec<Node>, bool, bool)> {
     let mut limited = false;
+    let mut deeper = false;
     let mut nodes: Vec<Node> = Vec::new();
     let mut visited: HashSet<Ident> = HashSet::new();
     let mut queue: VecDeque<Result<usize, Location>> = VecDeque::new();
@@ -1240,9 +1304,7 @@ fn walk(
         };
         let links = edges_of(conn, checkout, &loc, dir, &mut limited)?;
         if depth >= max_depth {
-            if !links.is_empty() {
-                limited = true;
-            }
+            deeper |= !links.is_empty();
             continue;
         }
         let mut unresolved = Vec::new();
@@ -1256,7 +1318,7 @@ fn walk(
                     continue;
                 }
                 if nodes.len() >= NODE_LIMIT {
-                    return Ok((nodes, true));
+                    return Ok((nodes, true, deeper));
                 }
                 visited.insert(ident(&loc));
                 nodes.push(Node::root(loc));
@@ -1269,7 +1331,7 @@ fn walk(
                 continue;
             }
             if nodes.len() >= NODE_LIMIT {
-                return Ok((nodes, true));
+                return Ok((nodes, true, deeper));
             }
             visited.insert(ident(&child.loc));
             nodes.push(Node {
@@ -1286,7 +1348,7 @@ fn walk(
             }
         }
     }
-    Ok((nodes, limited))
+    Ok((nodes, limited, deeper))
 }
 
 // ponytail: tests are told by their path, so `latest.ts` counts as one and is only listed later. Upgrade path: a fact property set by the analyzers.
