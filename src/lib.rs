@@ -1,9 +1,11 @@
 pub mod analyzers;
+pub mod assets;
 pub mod auth;
 pub mod budget;
 pub mod cli;
 pub mod graph;
 pub mod index;
+mod map;
 pub mod mcp;
 pub mod query;
 pub mod registry;

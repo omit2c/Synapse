@@ -97,7 +97,7 @@ Every `/api/*` request needs `Authorization: Bearer <credential>` or the session
 3. `/api/*` needs a valid credential or session, else 401.
 4. A cookie-authenticated write must carry `Origin`, else 403.
 
-Routes: `GET /api/status` (each checkout carries its `index`), `POST /api/checkouts` (`{"root", "workspace"}`), `GET /api/resolve?path=&workspace=`. The query routes `GET /api/find`, `/api/explore`, `/api/impact`, `/api/context` and `/api/expand` are described in [queries](query.md). Responses send `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`.
+Routes: `GET /api/status` (each checkout carries its `index`), `POST /api/checkouts` (`{"root", "workspace"}`), `GET /api/resolve?path=&workspace=`. The query routes `GET /api/find`, `/api/explore`, `/api/impact`, `/api/context` and `/api/expand` are described in [queries](query.md), and `GET /api/map` in [the explorer](explorer.md). Every other `GET` path serves the web interface, which holds no project data. Responses send `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` that allows only the service itself.
 
 ## Recovery
 
