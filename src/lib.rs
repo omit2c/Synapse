@@ -7,6 +7,7 @@ pub mod graph;
 pub mod index;
 mod map;
 pub mod mcp;
+pub mod memory;
 pub mod query;
 pub mod registry;
 pub mod service;
