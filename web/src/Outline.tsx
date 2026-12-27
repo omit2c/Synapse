@@ -177,6 +177,11 @@ export function pickerSections(items: Node[]): Section[] {
   ];
 }
 
+/** A row with many links lists the first few until it is selected. */
+function shownLines({ lines = [] }: Row, selected: boolean): string[] {
+  return selected || lines.length <= 5 ? lines : [...lines.slice(0, 4), `and ${lines.length - 4} more`];
+}
+
 type Props = {
   sections: Section[];
   selected: string | null;
@@ -208,6 +213,11 @@ export function Outline({ sections, selected, settled, focus, onSelect, onOpen, 
     const all = options(list.current);
     (all.find((el) => el.dataset.key === (focus.key ?? selected)) ?? all[0])?.focus();
   }, [settled, focus, selected]);
+
+  // An entry chosen on the map is shown in the list as well.
+  useEffect(() => {
+    options(list.current).find((el) => el.dataset.key === selected)?.scrollIntoView({ block: "nearest" });
+  }, [selected]);
 
   const rowOf = (el: HTMLElement) => enabled.find((row) => row.key === el.dataset.key);
 
@@ -276,7 +286,7 @@ export function Outline({ sections, selected, settled, focus, onSelect, onOpen, 
                   >
                     <span className="block font-medium">{row.title}</span>
                     {row.meta && <span className="block text-[12px] text-muted">{row.meta}</span>}
-                    {row.lines?.map((line, at) => (
+                    {shownLines(row, row.key === selected).map((line, at) => (
                       <span className="block text-[12px] text-muted" key={at}>
                         {line}
                       </span>

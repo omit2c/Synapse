@@ -122,6 +122,43 @@ test("trace of CheckoutForm reaches submitOrder and client, never legacy", async
   await expect(page.getByText("legacy")).toHaveCount(0);
 });
 
+test("a fact that uses and is used by another is listed on both sides", async ({ page, svc }) => {
+  const loop = join(svc.work, "shop", "web", "src", "loop");
+  mkdirSync(loop);
+  writeFileSync(join(loop, "ping.ts"), 'import { pong } from "./pong";\nexport function ping() {\n  pong();\n}\n');
+  writeFileSync(join(loop, "pong.ts"), 'import { ping } from "./ping";\nexport function pong() {\n  ping();\n}\n');
+  await signIn(page, svc);
+  const checkout = await register(page, svc, "shop");
+  await openView(page, svc, { c: checkout, trace: "ts:web/src/loop/ping#ping" });
+
+  for (const name of ["Uses", "Used by"]) {
+    await expect(page.getByRole("listbox", { name, exact: true }).getByText("pong", { exact: true }).first()).toBeVisible();
+  }
+});
+
+test("search leaves a trace, says when nothing fits, and closing the details returns the focus", async ({ page, svc }) => {
+  await signIn(page, svc);
+  const checkout = await register(page, svc, "shop");
+  await openView(page, svc, { c: checkout, in: SHOP_FORM, trace: SHOP_FORM_KEY, at: SHOP_FORM_KEY });
+  await expect(page.getByRole("listbox", { name: "Uses" })).toBeVisible();
+
+  const search = page.getByRole("combobox", { name: "Find a fact or path" });
+  await search.fill("nosuchthing");
+  await expect(page.getByText("No results").first()).toBeVisible();
+  await search.fill("submitOrder");
+  await page.locator("#result-0").click();
+  await expect(page).not.toHaveURL(/trace=/);
+  await expect(page).toHaveURL(/submitOrder/);
+  // A label outside the frame is not drawn, so this one shows that the map framed the new place.
+  await expect(page.locator(".label", { hasText: "submitOrder" }).first()).toBeVisible();
+
+  const chosen = page.locator('[role="option"][aria-selected="true"]');
+  await expect(chosen).toBeFocused();
+  await page.getByRole("button", { name: "Close" }).click();
+  await expect(page.locator("aside.detail")).toHaveCount(0);
+  expect(await page.evaluate(() => document.activeElement?.getAttribute("role"))).toBe("option");
+});
+
 test("shipping trace reaches ZSHIPMENT, never CRM, and says where it stops", async ({ page, svc }) => {
   await signIn(page, svc);
   const checkout = await register(page, svc, "shipping");

@@ -85,6 +85,8 @@ function relax(ids: string[], sizes: number[], links: Link[]): Vec[] {
     const next = random(hash(id));
     return [(next() - 0.5) * 2 * spread, (next() - 0.5) * 2 * spread, (next() - 0.5) * REST];
   });
+  // A link pulls less where both ends have many, or a dense folder shrinks to a clump.
+  const degree = ids.map((_, i) => links.filter((link) => link.from === i || link.to === i).length);
   for (let step = 0; step < STEPS; step++) {
     const heat = 1 - step / STEPS;
     const force = pos.map(([x, y]) => [-x * pull, -y * pull]);
@@ -106,7 +108,8 @@ function relax(ids: string[], sizes: number[], links: Link[]): Vec[] {
     }
     for (const { from, to, count } of links) {
       const rest = REST + sizes[from] + sizes[to];
-      act(from, to, (distance) => (rest - distance) * SPRING * (1 + 0.5 * Math.log2(1 + count)));
+      const strength = (SPRING * (1 + 0.5 * Math.log2(1 + count))) / Math.min(degree[from], degree[to]);
+      act(from, to, (distance) => (rest - distance) * strength);
     }
     for (let i = 0; i < n; i++) {
       for (const k of [0, 1]) pos[i][k] += Math.max(-0.8, Math.min(0.8, force[i][k] * heat));

@@ -25,24 +25,24 @@ synapse serve
 synapse login
 ```
 
-`synapse login` prints a one-time link. Open it once; the browser keeps a session until the service stops or `synapse reset-credential` is run. Without a session the page says so and does not show project data.
+`synapse login` prints a one-time link. Open it once; the browser stays signed in for 8 hours, or until `synapse reset-credential` is run. Without a session the page says so and does not show project data.
 
 Add a folder with the form on first use, or with the `Add folder` button later. Each checkout has a workspace name; the checkout menu switches between them.
 
 ## Read a map
 
-- The map shows the current folder. Folders and files are grouped; facts are inside them.
-- Lines are links. A dashed line is a link that may exist: the analysis found a possible target but could not confirm it. An arrow points to the part that is used.
-- Labels are names. Selecting an entry shows its source lines, its links and any notes.
+- The map shows one folder: a cell for each folder and file in it. A larger cell with more arms holds more facts. Opening a file shows its facts.
+- Lines are links. A dashed line is a link that may exist: the analysis found a possible target but could not confirm it. An arrow points to the part that is used. More lines between two cells stand for more links; a crowded map draws one per pair.
+- Labels are names. A name without room is left out until you point at its cell; the outline lists them all. Selecting a fact shows its source lines and any notes.
 - A gap is something the analysis could not follow. The detail panel lists gaps and the place where the evidence ends.
 
-Three depths of view are available:
+There are three views, and the address holds the current one, so back, forward and reload work:
 
-- **Folder** (`in=`): the folders and files inside a folder, and the links between them.
-- **Fact** (`at=`): one fact selected, with its source lines and its links.
-- **Trace** (`trace=`): the facts reached from the selected fact, forward and backward, up to 8 links away and at most 6000 tokens of answer. Entries past that stop; the outline says "stops here" where the trace ends. A trace shows what a change could reach; it does not prove a path is used at run time.
+- **Folder** (`in=`): the folders and files inside a folder, and the links between them. A folder that holds only one folder opens as that one.
+- **File** (`in=`): the facts of one file, and the places they link to.
+- **Trace** (`trace=`): what a fact uses, to the right, and what uses it, to the left. It follows up to 8 links, enough to get from a SAP app's manifest to its tables, and at most 6000 tokens of answer for each side. A fact on both sides is listed on both. "stops here" marks a name that could not be resolved. A trace shows what a change could reach; it does not prove that a path runs.
 
-The trace depth is 8, not 3, because the explorer follows the chain a SAP app takes from its manifest down to its data model, which is longer than three links.
+`at=` is the selected entry in any of them.
 
 ## Keys
 
@@ -56,8 +56,8 @@ On a phone the outline sits below the map and the details open as a sheet.
 
 ## Limits
 
-- At most 60 entries per view. More are counted in the `omitted` field and can be reached by choosing a folder.
-- At most 12 outside places (facts that link into the view from elsewhere) are drawn. The rest are counted.
+- At most 60 entries per view. The outline says how many are left out; search finds them.
+- At most 12 places outside the view are drawn, those with the most links first.
 - Folders group entries; they are not facts. A file with nothing to show is not listed; the outline says how many.
 - Without WebGL the map falls back to a flat drawing with the same labels and the same outline.
 
@@ -67,9 +67,9 @@ On a phone the outline sits below the map and the details open as a sheet.
 
 - `within`: the folder shown, or empty for the checkout.
 - `groups`: folders and files, with counts of facts, gaps and unresolved names.
-- `items`: facts inside the view, with their kind, location and handle.
-- `outside`: facts that link into the view from elsewhere, with their place.
-- `links`: `from`, `to`, `count` and `possible` (dashed when true).
+- `items`: in place of `groups` when `within` is a file: its facts, with their kind, location and handle.
+- `outside`: folders and files outside the view that have links with it.
+- `links`: `from`, `to`, `count` and `possible` (dashed when true). The two ends are positions in `groups` or `items`, continued by `outside`.
 - `omitted`: how many entries were left out of the view.
 
 The explorer uses the same query routes as the command line and the MCP adapter for details: `/api/find`, `/api/explore`, `/api/impact` and `/api/expand`. See [queries](query.md). `/api/expand` takes a handle and a budget only; a path or workspace is refused with status 400.
