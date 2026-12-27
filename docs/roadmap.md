@@ -10,7 +10,7 @@ The first milestone is a working path from a question to a source line and back 
 - [x] Trace a React checkout across imports. Trace an offline Fiori request through OData, CDS and RAP to ABAP.
 - [x] Expose the same scoped context through a CLI and Model Context Protocol (MCP). Count the serialized response against a requested token budget.
 - [x] Explore the graph and its supporting source ranges through a neural map or keyboard-accessible outline.
-- [ ] Hand off a task between Codex and Claude Code, change a file and flag the stale evidence on resume.
+- [x] Hand off a task between Codex and Claude Code, change a file and flag the stale evidence on resume.
 
 ## 2. Local release
 

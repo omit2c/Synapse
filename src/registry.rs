@@ -10,9 +10,10 @@ use serde::Serialize;
 
 // ponytail: one SQLite connection behind a mutex serializes every registry call.
 // Upgrade path: a small connection pool, since WAL readers do not block each other.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     include_str!("../migrations/001_registry.sql"),
     include_str!("../migrations/002_graph.sql"),
+    include_str!("../migrations/003_memory.sql"),
 ];
 
 const CHECKOUT_QUERY: &str = "SELECT c.id, c.project_id, c.root, w.name \

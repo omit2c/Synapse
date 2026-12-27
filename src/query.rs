@@ -74,12 +74,12 @@ struct Held {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     principal: String,
-    checkout: String,
+    pub(crate) checkout: String,
     snapshot: String,
-    key: String,
-    path: String,
-    start: u32,
-    end: u32,
+    pub(crate) key: String,
+    pub(crate) path: String,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
 }
 
 impl Handles {
@@ -172,6 +172,11 @@ fn lock(handles: &Mutex<Handles>) -> MutexGuard<'_, Handles> {
     handles.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What `handle` names, when it was issued to `principal` and has not expired.
+pub(crate) fn lookup(handles: &Mutex<Handles>, principal: &str, handle: &str) -> Option<Record> {
+    lock(handles).lookup(handle, principal)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Find,
@@ -207,14 +212,14 @@ pub(crate) fn reason(status: u16, message: &str) -> Reply {
     fail(status, json!({ "error": message }))
 }
 
-fn is_handle(text: &str) -> bool {
+pub(crate) fn is_handle(text: &str) -> bool {
     text.len() == 12
         && text
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn parse_budget(raw: Option<&str>, default: u64) -> Result<u64, Reply> {
+pub(crate) fn parse_budget(raw: Option<&str>, default: u64) -> Result<u64, Reply> {
     match raw {
         None => Ok(default),
         Some(text) => match text.parse::<u64>() {
@@ -784,7 +789,11 @@ fn rows(
     Ok(found)
 }
 
-fn facts_by_key(conn: &Connection, checkout: &str, key: &str) -> rusqlite::Result<Vec<Location>> {
+pub(crate) fn facts_by_key(
+    conn: &Connection,
+    checkout: &str,
+    key: &str,
+) -> rusqlite::Result<Vec<Location>> {
     rows(
         conn,
         &format!("{LOCATIONS} WHERE f.checkout_id = ?1 AND f.key = ?2 ORDER BY +f.path, f.start_line, f.key"),
@@ -1377,7 +1386,7 @@ fn indexed_digest(
 
 /// The bytes of an indexed file, read only when it is a regular file inside the checkout. None
 /// when the path leaves the checkout through a link.
-fn read_indexed_file(root: &Path, relative: &str) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_indexed_file(root: &Path, relative: &str) -> std::io::Result<Option<Vec<u8>>> {
     let mut path = root.to_path_buf();
     for part in relative.split('/') {
         let plain = matches!(

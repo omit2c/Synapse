@@ -105,6 +105,16 @@ def mcp_smoke(binary, state, source):
         fail(f"MCP find did not list README.md: {keys}")
 
 
+def handover_smoke(binary, state, source):
+    saved = cli(binary, state, "save", "--title", "Smoke task", "--done", "checked the index", "--path", source, "--workspace", "smoke")
+    if not saved.startswith("saved "):
+        fail(f"save printed {saved.strip()!r}")
+    task = saved.split()[1].rstrip(",")
+    answer = json.loads(cli(binary, state, "resume", task, "--path", source, "--workspace", "smoke", "--json"))
+    if answer["task"]["title"] != "Smoke task" or "changed" in answer:
+        fail(f"resume did not return the saved task unchanged: {answer}")
+
+
 def stop(process, state):
     if WINDOWS:
         process.send_signal(signal.CTRL_BREAK_EVENT)
@@ -175,6 +185,7 @@ def check_running(binary, state, source):
             fail("registered checkout is missing from authenticated status")
         query_smoke(binary, state, source)
         mcp_smoke(binary, state, source)
+        handover_smoke(binary, state, source)
     finally:
         stop(process, state)
 
@@ -195,7 +206,7 @@ def main():
         check_index(binary, state, source)
         check_running(binary, state, source)
         check_running(binary, state, source)
-        print("smoke ok: init, indexing and edit, serve, authenticated status, 401 without credential, find --json, MCP tools/call, restart, clean shutdown")
+        print("smoke ok: init, indexing and edit, serve, authenticated status, 401 without credential, find --json, MCP tools/call, save and resume, restart, clean shutdown")
     finally:
         shutil.rmtree(source, ignore_errors=True)
         if created:
