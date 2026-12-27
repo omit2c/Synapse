@@ -22,7 +22,7 @@ args = ["mcp"]
 
 Any other MCP client: a stdio server with the command `synapse mcp`. A client without MCP can run `synapse` commands; they give the same answers, unless the client's sandbox blocks connections to your own machine. Codex blocks them by default (`Operation not permitted`), so connect Codex through MCP.
 
-T3 Code starts Codex and Claude Code itself, so it uses whatever those two are set up with.
+T3 Code can hand Synapse to every agent it starts: add an MCP server in its settings, for one project or for all, with the command `synapse` and the argument `mcp`.
 
 What we tried with real clients, and what came out, is in [the handover trial](validation/handover.md).
 
