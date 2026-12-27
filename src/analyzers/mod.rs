@@ -13,7 +13,9 @@
 
 use crate::index::Analyzer;
 
+pub mod typescript;
+
 /// Every analyzer the service runs. The first that accepts a path owns it.
 pub fn all() -> Vec<Box<dyn Analyzer>> {
-    Vec::new()
+    vec![Box::new(typescript::TypeScript::default())]
 }
