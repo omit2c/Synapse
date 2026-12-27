@@ -1,0 +1,5 @@
+@EndUserText.label: 'Shipment service'
+define service /ACME/UI_SHIPMENT {
+  expose /ACME/C_SHIPMENT as Shipment;
+  expose ZI_CARRIER as Carrier;
+}
