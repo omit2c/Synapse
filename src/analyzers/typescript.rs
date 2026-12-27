@@ -3,61 +3,185 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use sha2::{Digest, Sha256};
 use tree_sitter::{Language, Node, Parser};
 use tree_sitter_typescript::{LANGUAGE_TSX, LANGUAGE_TYPESCRIPT};
 
-use crate::graph::{Analysis, Edge, Fact, Gap};
+use crate::graph::{hex, Analysis, Edge, Fact, Gap};
 use crate::index::Analyzer;
 
 const STAMP: &str = "typescript/1";
+
+/// Deepest syntax tree that is analyzed. The walk recurses, so this bounds its stack.
+const MAX_DEPTH: u32 = 1000;
 
 // Names that are never bound in a file and need no gap when called: language, browser, Node and
 // test globals.
 const GLOBALS: &[&str] = &[
     "Array",
+    "ArrayBuffer",
+    "BigInt",
+    "BigInt64Array",
+    "BigUint64Array",
     "Boolean",
+    "DataView",
     "Date",
     "Error",
+    "EvalError",
+    "Float32Array",
+    "Float64Array",
+    "Function",
+    "Int16Array",
+    "Int32Array",
+    "Int8Array",
+    "Intl",
     "JSON",
     "Map",
     "Math",
     "Number",
     "Object",
     "Promise",
+    "Proxy",
+    "RangeError",
+    "ReferenceError",
+    "Reflect",
+    "RegExp",
     "Set",
+    "SharedArrayBuffer",
     "String",
     "Symbol",
+    "SyntaxError",
+    "TypeError",
+    "URIError",
+    "Uint16Array",
+    "Uint32Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "WeakMap",
+    "WeakRef",
+    "WeakSet",
+    "AggregateError",
+    "FinalizationRegistry",
+    "decodeURI",
+    "decodeURIComponent",
+    "encodeURI",
+    "encodeURIComponent",
+    "eval",
+    "isFinite",
     "isNaN",
     "parseFloat",
     "parseInt",
+    "AbortController",
+    "Audio",
+    "Blob",
+    "BroadcastChannel",
+    "ClipboardItem",
+    "CustomEvent",
+    "DOMException",
+    "DOMMatrix",
+    "DOMParser",
+    "DOMPoint",
+    "DOMRect",
+    "DragEvent",
+    "Event",
+    "EventSource",
+    "EventTarget",
+    "File",
+    "FileReader",
+    "FocusEvent",
+    "FontFace",
+    "FormData",
+    "Headers",
+    "Image",
+    "ImageData",
+    "InputEvent",
+    "IntersectionObserver",
+    "KeyboardEvent",
+    "MessageChannel",
+    "MouseEvent",
+    "MutationObserver",
+    "Notification",
+    "OffscreenCanvas",
+    "Option",
+    "Path2D",
+    "PerformanceObserver",
+    "PointerEvent",
+    "ReadableStream",
+    "Request",
+    "ResizeObserver",
+    "Response",
+    "SharedWorker",
+    "TextDecoder",
+    "TextEncoder",
+    "TouchEvent",
+    "TransformStream",
+    "URL",
+    "URLSearchParams",
+    "WebSocket",
+    "WheelEvent",
+    "Worker",
+    "WritableStream",
+    "XMLHttpRequest",
+    "XMLSerializer",
+    "addEventListener",
     "alert",
+    "atob",
+    "btoa",
+    "cancelAnimationFrame",
+    "cancelIdleCallback",
     "clearInterval",
     "clearTimeout",
+    "confirm",
     "console",
+    "createImageBitmap",
+    "dispatchEvent",
     "document",
     "fetch",
+    "getComputedStyle",
+    "getSelection",
     "localStorage",
+    "matchMedia",
+    "postMessage",
+    "prompt",
+    "queueMicrotask",
+    "removeEventListener",
+    "reportError",
     "requestAnimationFrame",
+    "requestIdleCallback",
+    "scrollBy",
+    "scrollTo",
+    "sessionStorage",
     "setInterval",
     "setTimeout",
-    "URL",
+    "structuredClone",
     "window",
     "Buffer",
     "__dirname",
+    "clearImmediate",
     "exports",
     "module",
     "process",
     "require",
+    "setImmediate",
+    "after",
     "afterAll",
     "afterEach",
+    "assert",
+    "before",
     "beforeAll",
     "beforeEach",
+    "context",
     "describe",
     "expect",
+    "fdescribe",
+    "fit",
     "it",
     "jest",
+    "suite",
     "test",
     "vi",
+    "xdescribe",
+    "xit",
 ];
 
 // Extensions of files that are never code. An import of one gives no edge and no gap.
@@ -94,7 +218,9 @@ struct Raw {
 
 impl Analyzer for TypeScript {
     fn stamp(&self) -> String {
-        format!("{STAMP} {:?}", self.configs)
+        // Hashed because it is stored with every file.
+        let configs = format!("{:?}", self.configs);
+        format!("{STAMP} {}", hex(&Sha256::digest(configs)))
     }
 
     fn accepts(&self, path: &str) -> bool {
@@ -115,7 +241,21 @@ impl Analyzer for TypeScript {
         parser
             .set_language(&language)
             .map_err(|error| error.to_string())?;
-        let tree = parser.parse(text, None).ok_or("parser produced no tree")?;
+        let mut tree = parser.parse(text, None).ok_or("parser produced no tree")?;
+        if too_deep(tree.root_node()) {
+            return Err(format!("nested deeper than {MAX_DEPTH} levels"));
+        }
+        let mut text = std::borrow::Cow::from(text);
+        if tree.root_node().has_error() {
+            if let Some(masked) = mask_import_types(&text) {
+                if let Some(retry) = parser.parse(&masked, None) {
+                    if !retry.root_node().has_error() {
+                        tree = retry;
+                        text = masked.into();
+                    }
+                }
+            }
+        }
         if let Some(bad) = first_error(tree.root_node()) {
             return Err(format!(
                 "syntax error at line {}",
@@ -125,7 +265,7 @@ impl Analyzer for TypeScript {
         let module = module_key(path);
         let mut walk = Walk {
             ts: self,
-            src: text,
+            src: &text,
             file: path,
             module: module.clone(),
             scopes: vec![HashMap::new()],
@@ -138,7 +278,8 @@ impl Analyzer for TypeScript {
     }
 
     fn configures(&self, path: &str) -> bool {
-        path == "tsconfig.json" || path.ends_with("/tsconfig.json")
+        let name = basename(path);
+        name.starts_with("tsconfig") && name.ends_with(".json")
     }
 
     fn configure(&self, files: &[(String, Vec<u8>)]) -> Option<Box<dyn Analyzer>> {
@@ -148,6 +289,8 @@ impl Analyzer for TypeScript {
             .collect();
         let configs = raw
             .keys()
+            // The others, such as tsconfig.base.json, only matter where one extends them.
+            .filter(|path| basename(path) == "tsconfig.json")
             .map(|path| (parent_dir(path).to_string(), resolve(path, &raw, 0)))
             .collect();
         Some(Box::new(TypeScript { configs }))
@@ -437,9 +580,48 @@ fn is_uppercase(name: &str) -> bool {
 }
 
 fn kids(node: Node<'_>) -> Vec<Node<'_>> {
-    (0..node.child_count())
-        .filter_map(|index| node.child(index))
-        .collect()
+    node.children(&mut node.walk()).collect()
+}
+
+/// The source with each `typeof import("x")` replaced by `any` at the same length, or None when
+/// there is none.
+// ponytail: tree-sitter-typescript 0.23.2 rejects this type as an argument of a call, as in
+// vitest's `importOriginal<typeof import("x")>()`. The import it names is lost. Upgrade path: drop
+// this once the grammar reads it.
+fn mask_import_types(src: &[u8]) -> Option<Vec<u8>> {
+    const START: &[u8] = b"typeof import(";
+    let mut out = src.to_vec();
+    let mut at = 0;
+    while let Some(found) = out[at..].windows(START.len()).position(|w| w == START) {
+        let start = at + found;
+        let end = start + out[start..].iter().position(|byte| *byte == b')')? + 1;
+        for byte in &mut out[start..end] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+        out[start..start + 3].copy_from_slice(b"any");
+        at = end;
+    }
+    (at > 0).then_some(out)
+}
+
+/// Whether a tree is deeper than [`MAX_DEPTH`], found without recursion.
+fn too_deep(root: Node<'_>) -> bool {
+    let mut cursor = root.walk();
+    loop {
+        if cursor.depth() > MAX_DEPTH {
+            return true;
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+        }
+    }
 }
 
 fn text<'s>(src: &'s [u8], node: Node<'_>) -> &'s str {
@@ -457,16 +639,20 @@ fn lines(node: Node<'_>) -> (u32, u32) {
 /// The text of a string literal, or of a template without substitutions.
 fn literal(src: &[u8], node: Node<'_>) -> Option<String> {
     match node.kind() {
-        "string" => Some(text(src, node).trim_matches(['"', '\'']).to_string()),
+        "string" => unquoted(text(src, node)),
         "template_string"
             if !kids(node)
                 .iter()
                 .any(|kid| kid.kind() == "template_substitution") =>
         {
-            Some(text(src, node).trim_matches('`').to_string())
+            unquoted(text(src, node))
         }
         _ => None,
     }
+}
+
+fn unquoted(text: &str) -> Option<String> {
+    Some(text.get(1..text.len() - 1)?.to_string())
 }
 
 fn simple_name(src: &[u8], node: Node<'_>) -> Option<String> {
@@ -552,6 +738,11 @@ fn pattern_names(src: &[u8], node: Node<'_>, out: &mut Vec<String>) {
     }
 }
 
+/// `test` or `it`, as a global or imported from a package such as vitest.
+fn is_test_function(name: &str, binding: &Option<Binding>) -> bool {
+    matches!(name, "test" | "it") && matches!(binding, None | Some(Binding::Opaque))
+}
+
 fn is_function_like(kind: &str) -> bool {
     matches!(
         kind,
@@ -560,6 +751,7 @@ fn is_function_like(kind: &str) -> bool {
             | "function_expression"
             | "generator_function"
             | "arrow_function"
+            | "function_signature"
             | "method_definition"
             | "method_signature"
             | "abstract_method_signature"
@@ -644,6 +836,16 @@ enum Binding {
     Opaque,
 }
 
+impl Binding {
+    /// The key an export of this name leads to, if it is in this checkout.
+    fn key(self) -> Option<String> {
+        match self {
+            Binding::Key(key) | Binding::Namespace(key) => Some(key),
+            Binding::Local | Binding::Opaque => None,
+        }
+    }
+}
+
 enum Item {
     Named(String),
     Default,
@@ -722,8 +924,14 @@ impl Walk<'_> {
 
     fn bind_decl(&mut self, decl: Node<'_>) {
         match decl.kind() {
+            "ambient_declaration" => {
+                for kid in kids(decl) {
+                    self.bind_decl(kid);
+                }
+            }
             "function_declaration"
             | "generator_function_declaration"
+            | "function_signature"
             | "class_declaration"
             | "abstract_class_declaration"
             | "interface_declaration"
@@ -788,7 +996,12 @@ impl Walk<'_> {
 
     fn top_decl(&mut self, decl: Node<'_>, range: Node<'_>) {
         match decl.kind() {
-            "function_declaration" | "generator_function_declaration" => {
+            "ambient_declaration" => {
+                for kid in kids(decl) {
+                    self.top_decl(kid, range);
+                }
+            }
+            "function_declaration" | "generator_function_declaration" | "function_signature" => {
                 let name = name_of(self.src, decl).unwrap_or_else(|| "default".into());
                 let key = self.key(&name);
                 let kind = if is_uppercase(&name) && has_jsx(decl) {
@@ -835,10 +1048,16 @@ impl Walk<'_> {
     fn declarator(&mut self, declarator: Node<'_>, range: Node<'_>) {
         let name = declarator.child_by_field_name("name");
         let value = declarator.child_by_field_name("value");
+        let annotation = declarator.child_by_field_name("type");
         match name.filter(|n| n.kind() == "identifier") {
             Some(name) => {
                 let name = text(self.src, name).to_string();
                 let key = self.key(&name);
+                if let Some(annotation) = annotation {
+                    self.owners.push(key.clone());
+                    self.visit(annotation);
+                    self.owners.pop();
+                }
                 let function = value.and_then(|value| wrapped_function(self.src, value));
                 if let (Some(function), Some(value)) = (function, value) {
                     let kind = if is_uppercase(&name) && has_jsx(function) {
@@ -873,8 +1092,8 @@ impl Walk<'_> {
                         self.fact(&key, "constant", &name, range);
                     }
                 }
-                if let Some(value) = value {
-                    self.visit(value);
+                for part in [annotation, value].into_iter().flatten() {
+                    self.visit(part);
                 }
             }
         }
@@ -923,6 +1142,11 @@ impl Walk<'_> {
     fn class_like(&mut self, node: Node<'_>, key: Option<String>) {
         self.scopes.push(HashMap::new());
         self.bind_type_params(node);
+        if node.kind() == "class" {
+            if let Some(name) = name_of(self.src, node) {
+                self.bind_local(name);
+            }
+        }
         let owner = key.clone().unwrap_or_else(|| self.owner());
         self.owners.push(owner);
         self.classes.push(key.clone());
@@ -992,24 +1216,25 @@ impl Walk<'_> {
             self.top_decl(decl, statement);
             if let (true, Some(name)) = (is_default, name) {
                 let target = self.key(&name);
-                self.export_to("default", statement, statement, target);
+                self.export_to("default", statement, statement, Some(target));
             }
         } else if is_default {
             let Some(value) = statement.child_by_field_name("value") else {
                 return;
             };
             if value.kind() == "identifier" {
-                if let Some(Binding::Key(key)) = self.lookup(text(self.src, value)) {
+                if let Some(binding) = self.lookup(text(self.src, value)) {
                     // ponytail: `export default ...` re-exports as the key of the default name only; an import of that default is not followed to the named export. Upgrade path: map default keys to the named key in the graph.
-                    self.export_to("default", statement, statement, key);
+                    self.export_to("default", statement, statement, binding.key());
                 }
             } else {
                 self.anonymous_default(statement, value);
             }
         } else if let Some(spec) = export_source(self.src, statement) {
             self.import_edge(statement, &spec);
-            let Some(Target::Module(key)) = self.target(&spec) else {
-                return;
+            let module = match self.target(&spec) {
+                Some(Target::Module(key)) => Some(key),
+                _ => None,
             };
             let clause = kids(statement)
                 .into_iter()
@@ -1022,7 +1247,8 @@ impl Walk<'_> {
                         }
                         let (name, alias) = specifier_names(self.src, specifier);
                         let exported = alias.unwrap_or_else(|| name.clone());
-                        self.export_to(&exported, statement, specifier, format!("{key}#{name}"));
+                        let target = module.as_ref().map(|key| format!("{key}#{name}"));
+                        self.export_to(&exported, statement, specifier, target);
                     }
                 }
                 None => {
@@ -1030,7 +1256,7 @@ impl Walk<'_> {
                     let has_namespace = kids(statement)
                         .iter()
                         .any(|kid| kid.kind() == "namespace_export");
-                    if !has_namespace {
+                    if let (false, Some(key)) = (has_namespace, module) {
                         self.edge_from(self.module.clone(), "forwards", key, statement);
                     }
                 }
@@ -1044,22 +1270,26 @@ impl Walk<'_> {
                     continue;
                 }
                 let (local, alias) = specifier_names(self.src, specifier);
-                if let Some(Binding::Key(key)) = self.lookup(&local) {
+                if let Some(binding) = self.lookup(&local) {
+                    let target = binding.key();
                     // A local definition already has its own fact. Only a rename adds an export.
-                    let own = key.starts_with(&format!("{}#", self.module));
+                    let own = target.as_ref() == Some(&self.key(&local));
                     if alias.is_some() || !own {
                         let exported = alias.unwrap_or(local);
-                        self.export_to(&exported, statement, specifier, key);
+                        self.export_to(&exported, statement, specifier, target);
                     }
                 }
             }
         }
     }
 
-    fn export_to(&mut self, exported: &str, range: Node<'_>, at: Node<'_>, target: String) {
+    /// An exported name, with an edge to what it stands for when that is in this checkout.
+    fn export_to(&mut self, exported: &str, range: Node<'_>, at: Node<'_>, target: Option<String>) {
         let key = self.key(exported);
         self.fact(&key, "export", exported, range);
-        self.edge_from(key, "exports", target, at);
+        if let Some(target) = target {
+            self.edge_from(key, "exports", target, at);
+        }
     }
 
     fn anonymous_default(&mut self, statement: Node<'_>, value: Node<'_>) {
@@ -1196,9 +1426,13 @@ impl Walk<'_> {
     /// Declares the lexical names of a block, which are visible in all of it.
     fn declare_block(&mut self, statements: &[Node<'_>]) {
         for statement in statements {
+            // A namespace body can export its declarations.
+            let statement = statement
+                .child_by_field_name("declaration")
+                .unwrap_or(*statement);
             match statement.kind() {
                 "lexical_declaration" => {
-                    for declarator in kids(*statement) {
+                    for declarator in kids(statement) {
                         if declarator.kind() == "variable_declarator" {
                             let mut names = Vec::new();
                             if let Some(name) = declarator.child_by_field_name("name") {
@@ -1212,9 +1446,13 @@ impl Walk<'_> {
                 }
                 "function_declaration"
                 | "generator_function_declaration"
+                | "function_signature"
                 | "class_declaration"
-                | "abstract_class_declaration" => {
-                    if let Some(name) = name_of(self.src, *statement) {
+                | "abstract_class_declaration"
+                | "interface_declaration"
+                | "type_alias_declaration"
+                | "enum_declaration" => {
+                    if let Some(name) = name_of(self.src, statement) {
                         self.bind_local(name);
                     }
                 }
@@ -1269,16 +1507,24 @@ impl Walk<'_> {
                 if let Some(name) = node.child_by_field_name("name") {
                     self.pattern_expressions(name);
                 }
-                if let Some(value) = node.child_by_field_name("value") {
-                    self.visit(value);
+                for part in ["type", "value"] {
+                    if let Some(part) = node.child_by_field_name(part) {
+                        self.visit(part);
+                    }
                 }
             }
+            // Each of these has a `this` of its own.
             "function_declaration"
             | "generator_function_declaration"
             | "function_expression"
             | "generator_function"
-            | "arrow_function"
-            | "method_definition"
+            | "method_definition" => {
+                self.classes.push(None);
+                self.function_like(node);
+                self.classes.pop();
+            }
+            "arrow_function"
+            | "function_signature"
             | "method_signature"
             | "abstract_method_signature"
             | "function_type"
@@ -1287,6 +1533,15 @@ impl Walk<'_> {
             | "construct_signature" => self.function_like(node),
             "class_declaration" | "abstract_class_declaration" | "class" => {
                 self.class_like(node, None);
+            }
+            // The names in `[start: number, end: number]` are labels.
+            "tuple_type" => {
+                for kid in kids(node) {
+                    match kid.child_by_field_name("type") {
+                        Some(member) => self.visit(member),
+                        None => self.visit(kid),
+                    }
+                }
             }
             "call_expression" => self.call(node, false),
             "new_expression" => self.call(node, true),
@@ -1348,23 +1603,12 @@ impl Walk<'_> {
                 }
                 self.scopes.pop();
             }
-            "object_type" | "conditional_type" => {
+            "conditional_type" => {
                 self.scopes.push(HashMap::new());
-                if node.kind() == "conditional_type" {
-                    let mut names = Vec::new();
-                    collect_infers(self.src, node, &mut names);
-                    for name in names {
-                        self.bind_local(name);
-                    }
-                } else {
-                    // The name of a mapped type, such as `K` in `[K in keyof T]`, is local.
-                    for kid in kids(node) {
-                        if kid.kind() == "mapped_type_clause" {
-                            if let Some(name) = name_of(self.src, kid) {
-                                self.bind_local(name);
-                            }
-                        }
-                    }
+                let mut names = Vec::new();
+                collect_infers(self.src, node, &mut names);
+                for name in names {
+                    self.bind_local(name);
                 }
                 for kid in kids(node) {
                     self.visit(kid);
@@ -1372,11 +1616,15 @@ impl Walk<'_> {
                 self.scopes.pop();
             }
             "index_signature" => {
-                // The key of `[key: string]` is local to the signature.
+                // `key` in `[key: string]` and `K` in `[K in keyof T]` are local.
                 self.scopes.push(HashMap::new());
                 for kid in kids(node) {
                     if kid.kind() == "identifier" {
                         self.bind_local(text(self.src, kid).to_string());
+                    } else if kid.kind() == "mapped_type_clause" {
+                        if let Some(name) = name_of(self.src, kid) {
+                            self.bind_local(name);
+                        }
                     }
                 }
                 for kid in kids(node) {
@@ -1494,10 +1742,11 @@ impl Walk<'_> {
             "import" => self.dynamic_import(node, "import(expr)"),
             "identifier" => {
                 let name = text(self.src, callee).to_string();
-                let unbound = self.lookup(&name).is_none();
+                let binding = self.lookup(&name);
+                let unbound = binding.is_none();
                 if !new && name == "require" && unbound {
                     self.dynamic_import(node, "require(expr)");
-                } else if !new && unbound && matches!(name.as_str(), "test" | "it") {
+                } else if !new && is_test_function(&name, &binding) {
                     if let Some(title) = node
                         .child_by_field_name("arguments")
                         .and_then(|args| args.named_child(0))
@@ -1538,16 +1787,13 @@ impl Walk<'_> {
         }
     }
 
-    /// The literal title of `test.only(...)`, `it.skip(...)` and their kin, when unbound.
+    /// The literal title of `test.only(...)`, `it.skip(...)` and their kin.
     fn test_variant_title(&self, node: Node<'_>, callee: Node<'_>) -> Option<String> {
         let object = callee.child_by_field_name("object")?;
         let property = callee.child_by_field_name("property")?;
         let name = text(self.src, object);
         let variant = text(self.src, property);
-        if !matches!(name, "test" | "it")
-            || !matches!(variant, "only" | "skip")
-            || self.lookup(name).is_some()
-        {
+        if !is_test_function(name, &self.lookup(name)) || !matches!(variant, "only" | "skip") {
             return None;
         }
         node.child_by_field_name("arguments")?
@@ -1689,6 +1935,13 @@ impl Walk<'_> {
 
     fn fact(&mut self, key: &str, kind: &str, name: &str, range: Node<'_>) {
         let (start_line, end_line) = lines(range);
+        // Overloads directly after each other are one definition.
+        if let Some(last) = self.out.facts.last_mut() {
+            if last.key == key && last.kind == kind {
+                last.end_line = end_line;
+                return;
+            }
+        }
         self.out.facts.push(Fact {
             key: key.into(),
             kind: kind.into(),
@@ -1724,18 +1977,12 @@ fn export_source(src: &[u8], statement: Node<'_>) -> Option<String> {
         .and_then(|node| literal(src, node))
 }
 
-/// Local name and alias (`exported` name) of an export or import specifier.
+/// Local name and alias (`exported` name) of an export specifier.
 fn specifier_names(src: &[u8], specifier: Node<'_>) -> (String, Option<String>) {
-    let mut words: Vec<&str> = text(src, specifier).split_whitespace().collect();
-    // `type` before a name marks a type-only specifier, which names the same thing.
-    if words.len() > 1 && words[0] == "type" {
-        words.remove(0);
-    }
-    match words.as_slice() {
-        [name, "as", alias] => ((*name).to_string(), Some((*alias).to_string())),
-        [name, ..] => ((*name).to_string(), None),
-        [] => (String::new(), None),
-    }
+    let alias = specifier
+        .child_by_field_name("alias")
+        .map(|alias| text(src, alias).to_string());
+    (name_of(src, specifier).unwrap_or_default(), alias)
 }
 
 /// The bindings an import statement creates, with the item each one names.
@@ -1869,7 +2116,7 @@ import { client } from \"./api\";
 export { client as api2 };
 export { client };
 export default client;
-export { client as default2 } from \"./api\";
+export { type client /* c */ as default2 } from \"./api\";
 export * from \"./api\";
 export * as ns from \"./api\";
 export { readFile } from \"node:fs\";
@@ -1892,6 +2139,7 @@ export function local() {}
             ]
         );
         assert!(facts(&analysis).contains(&"ts:m#local function 9-9".to_string()));
+        assert!(facts(&analysis).contains(&"ts:m#readFile export 8-8".to_string()));
     }
 
     #[test]
@@ -2144,5 +2392,165 @@ export function App() { return <Button onClick={handle}><Missing /></Button>; }
             ]
         );
         assert_eq!(gaps(&analysis), ["3: component `Missing` is bound nowhere"]);
+    }
+
+    #[test]
+    fn names_declared_in_types_and_namespaces_shadow_imports() {
+        let source = "\
+import { send, Order } from \"./api\";
+export function a(send: string): void;
+export function a(send: string) {}
+export type Pair = [send: string, order: Order];
+export function b() { type Order = string; let x: Order; }
+namespace N { export function send() {} send(); }
+export type Keys = { [Order in \"a\"]: Order };
+export const c = class send { d() { send(); } };
+";
+        assert_eq!(
+            edges(&run("m.ts", source)),
+            [
+                "imports ts:m -> ts:api @1",
+                "references ts:m#Pair -> ts:api#Order @4",
+            ]
+        );
+    }
+
+    #[test]
+    fn variable_types_are_uses() {
+        let source = "\
+import type { Props } from \"./api\";
+export const a: Props = {};
+export function f() { const b: Props = a; }
+";
+        assert_eq!(
+            edges(&run("m.ts", source)),
+            [
+                "imports ts:m -> ts:api @1",
+                "references ts:m#a -> ts:api#Props @2",
+                "references ts:m#f -> ts:api#Props @3",
+                "references ts:m#f -> ts:m#a @3",
+            ]
+        );
+    }
+
+    #[test]
+    fn this_is_the_class_only_where_it_is_the_class() {
+        let source = "\
+export class A {
+  go() {
+    [1].map(() => this.yes());
+    [1].map(function () { this.no(); });
+    return { m() { this.no(); } };
+  }
+}
+";
+        assert_eq!(
+            edges(&run("m.ts", source)),
+            ["calls ts:m#A.go -> ts:m#A.yes @3"]
+        );
+    }
+
+    #[test]
+    fn declared_names_are_definitions() {
+        let source = "\
+export declare function f(id: string): void;
+export declare const v: number;
+declare class C { m(): void; }
+f(\"x\");
+";
+        let analysis = run("types/api.d.ts", source);
+        assert_eq!(
+            facts(&analysis),
+            [
+                "ts:types/api module 1-4",
+                "ts:types/api#f function 1-1",
+                "ts:types/api#v constant 2-2",
+                "ts:types/api#C class 3-3",
+            ]
+        );
+        assert_eq!(
+            edges(&analysis),
+            ["calls ts:types/api -> ts:types/api#f @4"]
+        );
+        assert!(analysis.gaps.is_empty());
+    }
+
+    #[test]
+    fn overloads_are_one_definition() {
+        let source = "\
+export function f(a: string): void;
+export function f(a: number): void;
+export function f(a: unknown) {}
+";
+        assert_eq!(
+            facts(&run("m.ts", source)),
+            ["ts:m module 1-3", "ts:m#f function 1-3"]
+        );
+    }
+
+    #[test]
+    fn a_test_function_imported_from_a_package_still_makes_tests() {
+        let source = "\
+import { it, test } from \"vitest\";
+import { f } from \"./f\";
+it(\"says 'hi'\", () => { f(); });
+test.only(\"b\", () => {});
+";
+        let analysis = run("m.test.ts", source);
+        assert!(facts(&analysis).contains(&"ts:m.test#test:says 'hi' test 3-3".to_string()));
+        assert!(facts(&analysis).contains(&"ts:m.test#test:b test 4-4".to_string()));
+        assert!(
+            edges(&analysis).contains(&"calls ts:m.test#test:says 'hi' -> ts:f#f @3".to_string())
+        );
+    }
+
+    #[test]
+    fn a_shared_tsconfig_base_is_a_configuration_file() {
+        let analyzer = TypeScript::default();
+        assert!(analyzer.configures("tsconfig.base.json"));
+        assert!(analyzer.configures("web/tsconfig.json"));
+        assert!(!analyzer.configures("web/package.json"));
+        // Only tsconfig.json applies to a directory by itself.
+        let analyzer = with_tsconfig(&[(
+            "tsconfig.base.json",
+            r#"{ "compilerOptions": { "paths": { "@a": ["a.ts"] } } }"#,
+        )]);
+        let analysis = analyzer
+            .analyze("x.ts", b"import a from \"@a\";\n")
+            .unwrap();
+        assert_eq!(edges(&analysis), ["imports ts:x -> npm:@a @1"]);
+    }
+
+    #[test]
+    fn module_extensions_and_import_require_are_read() {
+        let source = "import api = require(\"./api.cjs\");\napi.send();\n";
+        assert_eq!(
+            edges(&run("a/__tests__/m.mts", source)),
+            [
+                "calls ts:a/__tests__/m -> ts:a/__tests__/api#send @2",
+                "imports ts:a/__tests__/m -> ts:a/__tests__/api @1",
+            ]
+        );
+        assert_eq!(
+            facts(&run("a/__tests__/m.cts", "")),
+            ["ts:a/__tests__/m test-module 1-1"]
+        );
+    }
+
+    #[test]
+    fn a_call_with_an_import_type_argument_is_read() {
+        let source = "\
+import { f } from \"./f\";
+vi.mock(\"./x\", async (original) => {
+  const actual = await original<
+    typeof import(\"./x\")
+  >();
+  return { ...actual, f: f() };
+});
+";
+        assert_eq!(
+            edges(&run("m.ts", source)),
+            ["calls ts:m -> ts:f#f @6", "imports ts:m -> ts:f @1"]
+        );
     }
 }

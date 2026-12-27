@@ -19,9 +19,9 @@ Every key starts with `ts:` and the file path without its code extension and wit
 
 ## What is followed
 
-- **Facts.** Functions and components (a component is an uppercase name whose body has JSX), classes and their methods, constants, interfaces, types and enums, renamed or re-exported names, and tests written as `test` or `it`, with `.only` or `.skip`.
+- **Facts.** Functions and components (a component is an uppercase name whose body has JSX), classes and their methods, constants, interfaces, types and enums, renamed or re-exported names, and tests written as `test` or `it`, with `.only` or `.skip`, whether global or imported from a package.
 - **Imports.** Each import, `export ... from`, `require("x")` and `import("x")` with a literal specifier gives an `imports` edge from the module.
-- **Uses.** A bound name gives an edge: `calls` for a call or `new`, `renders` for a JSX component, `references` for any other use, including types and `onSubmit={submit}`. `api.submit()` after `import * as api` is a call of `api`'s `submit`. `x.member()` on another bound name gives a `references` edge to `x` and a `calls` edge to `x.member`. `this.member()` calls the member of the enclosing class.
+- **Uses.** A bound name gives an edge: `calls` for a call or `new`, `renders` for a JSX component, `references` for any other use, including types and `onSubmit={submit}`. `api.submit()` after `import * as api` is a call of `api`'s `submit`. `x.member()` on another bound name gives a `references` edge to `x` and a `calls` edge to `x.member`. `this.member()` calls the member of the enclosing class, except inside a nested function that has its own `this`.
 - **Exports.** A renamed export or a re-exported name gives an `exports` edge. `export * from "./x"` gives a `forwards` edge, and a name missing from one module is looked up in the modules it forwards to.
 - **Scopes.** A parameter, destructured name, block, loop variable, catch binding, hoisted function or nested function shadows an import or definition, and then no edge is made.
 
@@ -30,7 +30,7 @@ Edges start at the smallest enclosing fact. Nested functions are not facts, so t
 ## How specifiers resolve
 
 - A relative specifier is joined with the file's folder. A specifier that leaves the checkout is a gap.
-- A specifier matching `paths` in the nearest `tsconfig.json` uses the longest matching pattern and its first target. `baseUrl` and relative `extends` are read. Comments and trailing commas are allowed.
+- A specifier matching `paths` in the nearest `tsconfig.json` uses the longest matching pattern and its first target. `baseUrl` anchors those targets, and a relative `extends` is followed to any file named `tsconfig*.json`. Comments and trailing commas are allowed.
 - Anything else is a package.
 - Imports of files that are never code, such as `./form.css` or `./logo.svg`, give no edge and no gap.
 
@@ -46,14 +46,16 @@ A gap is recorded where the analyzer cannot be sure of a target. It is never gue
 - A JSX component, uppercase and bound nowhere.
 - An import that leaves the checkout, or an alias whose `tsconfig.json` cannot be read.
 
-A file with a syntax error is not analyzed. The indexer keeps its last good facts as stale.
+A file with a syntax error, or nested deeper than 1000 levels, is not analyzed. The indexer keeps its last good facts as stale.
 
 ## Known limits
 
-- Only the first target of a `paths` pattern is used, and `extends` from a package is ignored.
-- `export * as ns from "./x"` gives no edge, so `ns.member` is not followed.
-- `import x from` a module whose default is a named function does not reach the named function's uses.
+- A package of the same repository, imported by its package name, is treated as external unless `paths` maps it. Synapse does not read workspaces or `exports` in `package.json`, so uses across such packages are missing from an impact.
+- An import that relies on `baseUrl` alone, such as `components/button`, is treated as a package.
+- Only the first target of a `paths` pattern is used, and `extends` from a package or as a list is ignored.
+- An import of a default or renamed export leads to the export, and its `exports` edge leads on to the definition. A member called through one, such as `client.submit()` after `export { client } from "./api"`, stays unresolved.
+- `export * as ns from "./x"` gives no `forwards` edge, so `ns.member` is not followed. `export =` is not read.
 - Types and values share one namespace, so a type named like an import hides that import. That loses an edge rather than making a wrong one.
-- Declarations with `declare` are not bound, so calls of them are gaps and other uses give no edge.
+- An inherited member called through `this` stays unresolved.
 - Computed member names are not facts, and their contents belong to the enclosing fact.
-- `this` is the enclosing class everywhere, including inside a nested plain function.
+- In a file where the parser rejects `typeof import("x")` as a type argument, those types are skipped.

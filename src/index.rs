@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ignore::{DirEntry, WalkBuilder};
@@ -547,11 +547,16 @@ fn has_private_key(bytes: &[u8]) -> bool {
         .any(|line| line.starts_with("-----BEGIN ") && line.ends_with("PRIVATE KEY-----"))
 }
 
+/// Runs on a thread of its own: syntax trees are walked by recursion, which needs a known stack.
 fn run_analyzer(analyzer: &dyn Analyzer, path: &str, bytes: &[u8]) -> Result<Analysis, String> {
-    match catch_unwind(AssertUnwindSafe(|| analyzer.analyze(path, bytes))) {
-        Ok(result) => result,
-        Err(_) => Err("analyzer panicked".into()),
-    }
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn_scoped(scope, || analyzer.analyze(path, bytes))
+            .map_err(|error| format!("analyzer could not start: {error}"))?
+            .join()
+            .unwrap_or_else(|_| Err("analyzer panicked".into()))
+    })
 }
 
 fn cached(conn: &Connection, digest: &str, path: &str, stamp: &str) -> Option<Analysis> {

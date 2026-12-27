@@ -149,3 +149,33 @@ fn comment_only_tsconfig_change_reanalyzes_nothing() {
         .unwrap();
     assert_eq!(status.state, "ready");
 }
+
+#[test]
+fn deep_nesting_is_analyzed_up_to_a_limit_and_never_overflows_the_stack() {
+    let fixture = Fixture::open("shop", "nesting");
+    // Tree levels per repetition, as each shape uses the stack differently.
+    for (open, close, levels) in [
+        ("1 + ", "", 1),
+        ("() => ", "", 1),
+        ("f(", ")", 2),
+        ("class { a = ", "}", 3),
+        ("function () { return ", "}", 3),
+    ] {
+        for (depth, failed) in [(990, 0), (100_000, 1)] {
+            let count = depth / levels;
+            let source = format!(
+                "export const a = {}1{};\n",
+                open.repeat(count),
+                close.repeat(count)
+            );
+            fixture.write("web/src/deep.ts", &source);
+            fixture.index();
+            let status = fixture
+                .registry
+                .index_status(&fixture.checkout.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.failed, failed, "{open} {:?}", status.errors);
+        }
+    }
+}

@@ -84,11 +84,7 @@ impl Fixture {
     /// Edges of `source` as `(kind, target, "path:line")`. Unresolved targets start with `?`.
     pub fn edges(&self, source: &str) -> BTreeSet<(String, String, String)> {
         let mut out = BTreeSet::new();
-        for link in self
-            .registry
-            .edges_from(&self.checkout.id, source)
-            .unwrap()
-        {
+        for link in self.registry.edges_from(&self.checkout.id, source).unwrap() {
             let at = format!("{}:{}", link.path, link.edge.start_line);
             let targets = match link.targets.is_empty() {
                 true => vec![format!("?{}", link.edge.target_key)],
@@ -168,7 +164,10 @@ impl Fixture {
                     .iter()
                     .zip(&gaps)
                     .all(|(found, gap)| found.0 == gap.0 && found.1.contains(&gap.1));
-            assert!(matches, "gaps of {path}: found {found:?}, expected {gaps:?}");
+            assert!(
+                matches,
+                "gaps of {path}: found {found:?}, expected {gaps:?}"
+            );
         }
     }
 }
