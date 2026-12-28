@@ -289,7 +289,12 @@ fn private_paths(root: &Path) -> Vec<String> {
     );
     paths
         .iter()
-        .map(|path| normal(path))
+        .map(|path| {
+            // Windows gives a canonical path as `\\?\D:\work`, and people write `D:\work`.
+            let path = normal(path);
+            let plain = path.strip_prefix("//?/unc").or(path.strip_prefix("//?/"));
+            plain.unwrap_or(&path).to_string()
+        })
         .filter(|path| {
             path.split('/')
                 .filter(|part| !part.is_empty() && !part.ends_with(':'))
@@ -668,5 +673,24 @@ fn answer(status: u16, value: Value) -> Reply {
     Reply {
         status,
         body: value.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_canonical_windows_root_is_found_the_way_people_write_it() {
+        for (root, text) in [
+            (r"\\?\D:\work\shop", r"Open D:\work\shop\web to see it"),
+            (r"\\?\D:\work\shop", "Open d:/work/shop to see it"),
+            (r"\\?\UNC\server\share\shop", r"Open \\server\share\shop"),
+        ] {
+            let private = private_paths(Path::new(root));
+            assert!(private_path(text, &private), "{root}: {private:?}");
+        }
+        let private = private_paths(Path::new(r"\\?\D:\work\shop"));
+        assert!(!private_path(r"Open D:\work\other", &private));
     }
 }
