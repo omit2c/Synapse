@@ -5,8 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::sync::Mutex;
 use synapse::graph::{Analysis, Edge, Fact, LocateError};
 use synapse::index::{reconcile, Analyzer, Mode};
+use synapse::knowledge;
+use synapse::query::Handles;
 use synapse::registry::{Checkout, Registry};
 use synapse::{locate, Evidence, Scope};
 
@@ -482,36 +486,42 @@ fn search_follows_facts_and_hostile_text_is_inert() {
 fn notes_survive_edits_deletion_and_rebuild_and_only_citing_notes_go_stale() {
     let (base, registry, checkout) = setup("notes");
     let root = base.join("shop");
+    let handles = Mutex::new(Handles::new(Duration::from_secs(3600), 100));
     let calls = Arc::new(AtomicUsize::new(0));
     let analyzers = toy(&calls, "toy-1");
     write(&root.join("a.toy"), "def submit\n");
     write(&root.join("b.toy"), "def other\n");
     full(&registry, &checkout, &analyzers);
-    let citing_a = registry
-        .annotate(
-            &checkout.id,
-            "submit",
-            "a is fine because of the form",
-            "tester",
-            &["a.toy"],
-        )
-        .unwrap();
-    registry
-        .annotate(&checkout.id, "submit", "b reads well", "tester", &["b.toy"])
-        .unwrap();
+    let citing_a = note(
+        &registry,
+        &handles,
+        &checkout,
+        json!({"path": root, "kind": "note", "body": "a is fine because of the form",
+               "about": ["submit"], "by": "tester"}),
+    );
+    let citing_b = note(
+        &registry,
+        &handles,
+        &checkout,
+        json!({"path": root, "kind": "note", "body": "b reads well",
+               "about": ["other"], "by": "tester"}),
+    );
 
     write(&root.join("a.toy"), "def submit\ndef extra\n");
     full(&registry, &checkout, &analyzers);
-    let notes = registry.annotations(&checkout.id, "submit").unwrap();
-    assert_eq!(notes.len(), 2);
-    for note in &notes {
-        assert_eq!(note.stale, note.id == citing_a, "{}", note.body);
-    }
+    let notes = knowledge::on(&registry, &checkout.id, "submit").unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].id, citing_a);
+    assert!(notes[0].stale);
+    let other = knowledge::on(&registry, &checkout.id, "other").unwrap();
+    assert_eq!(
+        (other[0].id.as_str(), other[0].stale),
+        (citing_b.as_str(), false)
+    );
 
     fs::remove_file(root.join("a.toy")).unwrap();
     full(&registry, &checkout, &analyzers);
-    assert!(registry
-        .annotations(&checkout.id, "submit")
+    assert!(knowledge::on(&registry, &checkout.id, "submit")
         .unwrap()
         .iter()
         .any(|n| n.id == citing_a && n.stale));
@@ -519,10 +529,24 @@ fn notes_survive_edits_deletion_and_rebuild_and_only_citing_notes_go_stale() {
     registry.request_rebuild(&checkout.id).unwrap();
     assert!(registry.index_status(&checkout.id).unwrap().is_none());
     full(&registry, &checkout, &analyzers);
-    let after = registry.annotations(&checkout.id, "submit").unwrap();
-    assert_eq!(after.len(), 2);
+    let after = knowledge::on(&registry, &checkout.id, "submit").unwrap();
     assert!(after.iter().any(|n| n.id == citing_a && n.stale));
+    let after = knowledge::on(&registry, &checkout.id, "other").unwrap();
     assert!(after.iter().any(|n| n.body == "b reads well" && !n.stale));
+}
+
+/// Saves a record through the same parse and save the service uses, and returns its id.
+fn note(
+    registry: &Registry,
+    handles: &Mutex<Handles>,
+    checkout: &Checkout,
+    request: Value,
+) -> String {
+    let save = knowledge::Save::parse(request.to_string().as_bytes()).unwrap();
+    let reply = knowledge::save(registry, handles, "tester", checkout, &save);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let answer: Value = serde_json::from_str(&reply.body).unwrap();
+    answer["id"].as_str().unwrap().to_string()
 }
 
 #[test]

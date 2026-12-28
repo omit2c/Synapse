@@ -11,11 +11,12 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use support::Fixture;
 use synapse::analyzers;
 use synapse::budget::estimate;
 use synapse::index::{reconcile, Mode};
+use synapse::knowledge;
 use synapse::query::{self, Handles};
 use synapse::registry::Registry;
 
@@ -966,16 +967,21 @@ fn a_name_that_names_one_fact_is_the_subject() {
 fn notes_follow_their_item_and_turn_stale_after_an_edit() {
     let fixture = Fixture::open("shop", "notes");
     let handles = handles();
-    fixture
-        .registry
-        .annotate(
-            &fixture.checkout.id,
-            "ts:api/client#post",
-            "retries are not handled here",
-            "review",
-            &["api/client.ts"],
-        )
-        .unwrap();
+    let save = knowledge::Save::parse(
+        json!({"path": fixture.root, "kind": "note", "body": "retries are not handled here",
+               "about": ["ts:api/client#post"], "by": "review"})
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let reply = knowledge::save(
+        &fixture.registry,
+        &handles,
+        PRINCIPAL,
+        &fixture.checkout,
+        &save,
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
     let params = [("q", "ts:web/src/checkout/CheckoutForm#CheckoutForm")];
     let before = ok(&fixture, &handles, "explore", &params);
     assert_eq!(keys(&before)[5], "ts:api/client#post");

@@ -5,6 +5,7 @@ pub mod budget;
 pub mod cli;
 pub mod graph;
 pub mod index;
+pub mod knowledge;
 mod map;
 pub mod mcp;
 pub mod memory;

@@ -52,6 +52,7 @@ What changed is worked out by comparing the index with its state at the save. Sy
 | Source and facts of registered projects | yes | yes |
 | A task whose id they were given, in its project | yes | yes |
 | A list of tasks, or deleting one | no | `synapse tasks`, `synapse forget ID` |
+| Records (notes and features people write on facts) | yes, in the answers that cite a fact; they cannot write, edit or forget one | `synapse knowledge …` |
 | Personal notes | only in a task you share them with | `synapse personal …` |
 
 Personal notes are for preferences that no project should hold, such as "explain changes in German". Nothing shows them until you allow it for one task:
@@ -60,6 +61,8 @@ Personal notes are for preferences that no project should hold, such as "explain
 synapse personal add "Keep pull requests under 300 lines"
 synapse personal share 1a2b3c4d
 ```
+
+Records are written by people. An agent reads them where they cite a fact, and sees what each one says and whether it is stale. No MCP tool writes, edits, exports or imports a record. Agent contributions come later.
 
 This is a limit on what the tools hand out, not a wall. An agent that may run commands as you can run `synapse tasks` too, and can read the state directory. Do not put secrets into tasks or notes.
 

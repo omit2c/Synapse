@@ -14,6 +14,8 @@ synapse expand HANDLE      # the source behind a handle from an earlier answer
 synapse mcp                # the MCP stdio adapter
 ```
 
+Records (notes and features people write on facts) are shown with the facts they cite, see [local.md](local.md#records). `find` also returns the facts of a feature whose title contains the text, and an equal title ranks like an exact name. `context` puts the facts of a feature first when every word of its title is in the task.
+
 Flags: `--path` (absolute path inside the checkout, also a folder or file in it; default the current directory), `--workspace` (when the path is registered in several), `--budget` (1 to 20000), `--snapshot` (the snapshot the answer must come from, at least 16 characters), `--depth` (1 to 12, `explore` and `impact` only; `explore` goes 12 deep by default, `impact` 1), `--data` (follow only the links that move data, `explore`, `impact` and `route`), `--json` (print the body as the service sent it). Without `--json` you get one line per item, indented by depth, then unresolved links, gaps, notes and one line for omissions.
 
 Over HTTP the same questions are `GET /api/find`, `/api/explore`, `/api/impact`, `/api/context`, `/api/route` (`q` and `to`) and `/api/expand`, with the same parameters as query strings, authenticated as described in [API access](local.md#api-access).
@@ -26,7 +28,7 @@ Over HTTP the same questions are `GET /api/find`, `/api/explore`, `/api/impact`,
 ```
 
 - `from` is the index in `items` of the entry an item hangs on. `via` and `seen` name the edge and where it is written.
-- `unresolved` lists edges with no target, each once per item, where it is first seen; `gaps` lists places in an item's own lines the analyzer could not resolve, each once per answer; `notes` are the notes on an item, marked `stale` once its lines change.
+- `unresolved` lists edges with no target, each once per item, where it is first seen; `gaps` lists places in an item's own lines the analyzer could not resolve, each once per answer; `notes` are the records that cite an item, marked `stale` once a file they cite changes or is gone. A feature's record has `feature` with its title, and `body` is left out when it is empty.
 - `ambiguous` means the edge had several targets. Each is listed and none is followed further.
 - `impact` answers who uses the fact directly, before anything else. `files` lists each file with the lines, also where the fact is used under the name another module exports it as. It stands before the details, so a small budget cuts those first. `mentions` lists other files that have the name in their text, where no link was found: a comment, a document, or code the analyzers do not follow. Files that define or use another fact of the same name are left out. The search takes at most two seconds. `hint` names a file it could not read or did not reach. It does not run for names no code would repeat, such as a module's.
 - With a depth of 2 or more the `items` of `impact` go on to what reaches the fact through its users. `files` stays the direct uses.
@@ -38,6 +40,7 @@ Over HTTP the same questions are `GET /api/find`, `/api/explore`, `/api/impact`,
 - When a name fits several facts, `path` chooses: a fact in that folder or file wins over those outside it. If several are left, the answer lists them as ambiguous items and nothing is walked. A module does not count when something in it has its name. In ABAP a table or view wins over a behavior definition or alias of the same name, and `hint` says how many were left out.
 - The path of a file stands for what the file defines. If it defines several things, the answer lists them. If the index found nothing in it, `hint` says that instead of claiming that nothing uses it.
 - `hint` says what to do next when nothing matched, when several facts fit, or when the path chose between facts of one name.
+- `feature:TITLE` as the subject of `explore` or `impact` names a feature, in any case. A bare title is a feature only when no fact fits the text. `explore` walks from each fact of the feature and `hint` says how many of them are gone from the index. `impact` lists those facts as ambiguous and walks nothing, so `hint` asks for one of their keys.
 - `state` appears while the index is not `ready`. The answer may then be incomplete.
 
 Errors are `{"error": "…"}`. 404 not registered, 409 with `workspaces` for an ambiguous path, 409 `stale snapshot` with the current `snapshot`, 410 unknown or expired handle, 422 `budget too small` with `needed`, 400 for a bad parameter. Parameters are checked strictly: an unknown name is a 400.

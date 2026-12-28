@@ -12,7 +12,7 @@ Synapse runs as one local process that listens on `127.0.0.1` only. Registration
 
 Override it with `--state-dir DIR` or `SYNAPSE_STATE_DIR`. On Unix the directory is created with mode 0700. It holds:
 
-- `synapse.db`: the registry, browser tokens, the file index, notes, saved tasks and personal notes.
+- `synapse.db`: the registry, browser tokens, the file index, records, saved tasks and personal notes.
 - `credential`: the local bearer credential, mode 0600.
 - `service.lock`: held by a running `serve`.
 - `open.lock`: held for a moment while a command opens the database.
@@ -78,7 +78,7 @@ These are never indexed, whatever an ignore file says:
 synapse rebuild [PATH] [--workspace NAME]
 ```
 
-Deletes the checkout's file rows and index state, so a running service reads every file again within a second or so. Results already cached for the same content are reused, and notes stay.
+Deletes the checkout's file rows and index state, so a running service reads every file again within a second or so. Results already cached for the same content are reused, and records stay.
 
 ## Tasks and notes
 
@@ -95,6 +95,28 @@ synapse personal unshare 1a2b3c4d
 ```
 
 Personal notes leave the state directory only through a task that shares them. No HTTP route or MCP tool lists tasks or notes, so an agent can resume a task only if someone gives it the id. `rebuild` keeps tasks: a resume after it reports only real changes. `forget` removes every row of the task. The calls are described in [queries](query.md#handover).
+
+## Records
+
+People write notes and features on facts. A note is a text on facts. A feature is a title with the facts that belong to it and an optional text. Records belong to one checkout, so another worktree does not see them. Answers show the records that cite a fact (see [queries](query.md#the-answer)). Nothing writes them into the checkout yet.
+
+```sh
+synapse knowledge                                  # every record: id, kind, stale or current, title or text
+synapse knowledge note "Retries are missing here" --about ts:api/client#post
+synapse knowledge feature "Checkout" --about ts:orders/submitOrder#submitOrder --text "From the form to the order."
+synapse knowledge edit ID --text "…"               # what is left out stays; saving again confirms the evidence
+synapse knowledge forget ID
+```
+
+`--about` takes a fact key, a handle from an earlier answer, or `path:start-end` in an indexed file. Repeat it for each fact. `--path`, `--workspace`, `--json` and `--by` (default `cli`) work as for `save`, but an edit keeps the author unless `--by` names another. `edit` reads the current revision first, and an unknown id fails with status 1.
+
+- A note has 1 to 1000 characters and at least one `--about` that names a fact key.
+- A feature needs a title of one line, up to 200 characters. Its text is up to 1000 characters and may be empty.
+- A record cites 1 to 50 entries when it starts, and `edit --about` replaces them. A checkout holds at most 1000 records.
+- A record is stale when a file it cites changed or is gone. Saving it again without `--about` confirms the lines that are still there, and keeps it stale when the fact is gone.
+- Each save gives a new revision. A change made against an older one is refused with 409, and nothing is stored.
+
+Over HTTP, `GET /api/knowledge?path=&workspace=` lists the records, features first. `POST /api/knowledge/save` writes one, with `id` and `revision` to change it, and `POST /api/knowledge/forget` with `{"path","workspace","id"}` deletes it. Both writes take JSON of at most 64 KB and need the session or bearer checks described below.
 
 ## Sign in to the browser
 
@@ -113,7 +135,7 @@ Every `/api/*` request needs `Authorization: Bearer <credential>` or the session
 3. `/api/*` needs a valid credential or session, else 401.
 4. A cookie-authenticated write must carry `Origin`, else 403.
 
-Routes: `GET /api/status` (each checkout carries its `index`), `POST /api/checkouts` (`{"root", "workspace"}`), `GET /api/resolve?path=&workspace=`, `POST /api/save` and `GET /api/resume`, described in [queries](query.md#handover). The query routes `GET /api/find`, `/api/explore`, `/api/impact`, `/api/context` and `/api/expand` are described in [queries](query.md), and `GET /api/map` in [the explorer](explorer.md). Every other `GET` path serves the web interface, which holds no project data. Responses send `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` that allows only the service itself.
+Routes: `GET /api/status` (each checkout carries its `index`), `POST /api/checkouts` (`{"root", "workspace"}`), `GET /api/resolve?path=&workspace=`, `POST /api/save` and `GET /api/resume`, described in [queries](query.md#handover). `GET /api/knowledge`, `POST /api/knowledge/save` and `POST /api/knowledge/forget` are described in [records](#records). The query routes `GET /api/find`, `/api/explore`, `/api/impact`, `/api/context` and `/api/expand` are described in [queries](query.md), and `GET /api/map` in [the explorer](explorer.md). Every other `GET` path serves the web interface, which holds no project data. Responses send `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` that allows only the service itself.
 
 ## Recovery
 

@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use axum::extract::Query;
 use axum::http::Uri;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -19,9 +19,9 @@ use crate::graph::{self, Location};
 use crate::query::{self, Handles, Reply};
 use crate::registry::{Checkout, Registry};
 
-const TITLE_MAX: usize = 200;
-const BY_MAX: usize = 64;
-const ENTRY_MAX: usize = 1000;
+pub(crate) const TITLE_MAX: usize = 200;
+pub(crate) const BY_MAX: usize = 64;
+pub(crate) const ENTRY_MAX: usize = 1000;
 const LIST_MAX: usize = 50;
 const CHANGED_MAX: usize = 50;
 const DEFAULT_BUDGET: u64 = 1500;
@@ -456,17 +456,19 @@ fn render(gathered: &Gathered, count: usize) -> Value {
 }
 
 /// A piece of evidence: a fact's key with its lines, or a plain range. `digest` is the file's.
-struct Cite {
-    path: String,
-    key: String,
-    start: u32,
-    end: u32,
-    digest: String,
+/// A key with no path names a fact only, for notes saved before any file was cited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Cite {
+    pub(crate) path: String,
+    pub(crate) key: String,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) digest: String,
 }
 
 /// Resolves one evidence entry for a save: a handle from an earlier answer to the same caller, a
 /// fact's exact key, or `path:line` and `path:start-end` inside an indexed file.
-fn cite(
+pub(crate) fn cite(
     conn: &Connection,
     handles: &Mutex<Handles>,
     principal: &str,
@@ -561,7 +563,7 @@ fn ranged(entry: &str) -> Option<(&str, u32, u32)> {
 
 /// The digest and line count of an indexed file, read as it is now. None when the index does not
 /// hold the path or could not read it, or the file cannot be read inside the checkout.
-fn indexed(
+pub(crate) fn indexed(
     conn: &Connection,
     checkout: &Checkout,
     path: &str,
@@ -584,7 +586,7 @@ fn indexed(
 }
 
 /// The first fact with `key` in `path`, with its current lines.
-fn keyed(
+pub(crate) fn keyed(
     conn: &Connection,
     checkout: &Checkout,
     key: &str,
@@ -597,7 +599,7 @@ fn keyed(
 
 /// What one saved piece of evidence says now: where it is, whether its file changed since the
 /// save, and a handle to open it. A plain range gets a handle only while its file is unchanged.
-fn evidence_value(
+pub(crate) fn evidence_value(
     conn: &Connection,
     handles: &Mutex<Handles>,
     principal: &str,
@@ -605,6 +607,22 @@ fn evidence_value(
     snapshot: &str,
     saved: &Cite,
 ) -> rusqlite::Result<Value> {
+    if saved.path.is_empty() {
+        // Only the key is known. Its first fact stands for it, or it is missing.
+        let Some(fact) = query::facts_by_key(conn, &checkout.id, &saved.key)?
+            .into_iter()
+            .next()
+        else {
+            return Ok(missing(saved));
+        };
+        let range = (fact.path.as_str(), fact.start_line, fact.end_line);
+        let handle = query::issue(handles, principal, &checkout.id, snapshot, &fact.key, range);
+        return Ok(json!({
+            "at": span(&fact.path, fact.start_line, fact.end_line),
+            "key": fact.key,
+            "handle": handle,
+        }));
+    }
     let current: Option<String> = conn
         .query_row(
             "SELECT digest FROM file WHERE checkout_id = ?1 AND path = ?2",
@@ -650,7 +668,10 @@ fn evidence_value(
 }
 
 fn missing(saved: &Cite) -> Value {
-    let mut value = json!({"at": span(&saved.path, saved.start, saved.end), "missing": true});
+    let mut value = json!({"missing": true});
+    if !saved.path.is_empty() {
+        value["at"] = json!(span(&saved.path, saved.start, saved.end));
+    }
     if !saved.key.is_empty() {
         value["key"] = json!(saved.key);
     }
@@ -834,7 +855,7 @@ fn entries(name: &str, list: Vec<String>) -> Result<Vec<String>, Reply> {
 }
 
 /// A short text that must stay on one line, such as a title or a name.
-fn line(name: &str, text: &str, max: usize) -> Result<String, Reply> {
+pub(crate) fn line(name: &str, text: &str, max: usize) -> Result<String, Reply> {
     let text = text.trim();
     let count = text.chars().count();
     if (1..=max).contains(&count) && !text.chars().any(char::is_control) {
@@ -868,7 +889,7 @@ fn json_reply(status: u16, value: Value) -> Reply {
     }
 }
 
-fn short(snapshot: &str) -> &str {
+pub(crate) fn short(snapshot: &str) -> &str {
     &snapshot[..16.min(snapshot.len())]
 }
 
@@ -880,7 +901,7 @@ fn now_secs() -> i64 {
     graph::now_millis() / 1000
 }
 
-fn query_list<P: rusqlite::Params, T>(
+pub(crate) fn query_list<P: rusqlite::Params, T>(
     conn: &Connection,
     sql: &str,
     params: P,

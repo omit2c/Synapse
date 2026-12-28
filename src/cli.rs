@@ -210,16 +210,21 @@ pub fn render(body: &str) -> String {
         );
     }
     for row in array(&value, "notes") {
-        out += &format!(
-            "note ({}{}): {}\n",
-            text_of(row, "origin"),
-            if row.get("stale").is_some() {
-                ", stale"
-            } else {
-                ""
-            },
-            text_of(row, "body")
-        );
+        let kind = match row.get("feature") {
+            Some(_) => format!("feature {}", text_of(row, "feature")),
+            None => "note".to_string(),
+        };
+        let stale = if row.get("stale").is_some() {
+            ", stale"
+        } else {
+            ""
+        };
+        out += &format!("{kind} ({}{stale})", text_of(row, "origin"));
+        let body = text_of(row, "body");
+        if !body.is_empty() {
+            out += &format!(": {body}");
+        }
+        out.push('\n');
     }
     if let Some(omitted) = value.get("omitted") {
         let count = |name: &str| omitted.get(name).and_then(Value::as_u64).unwrap_or(0);
@@ -319,6 +324,34 @@ pub fn render_resume(body: &str) -> String {
         .unwrap_or_default();
     if !omitted.is_empty() {
         out += &format!("omitted: {}\n", omitted.join(", "));
+    }
+    out
+}
+
+/// The list of records: one line each, with its id, kind, whether it is stale, and its title or
+/// text. Control characters in the text print as spaces, so each record stays on one line.
+pub fn render_knowledge(body: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return format!("{body}\n");
+    };
+    let mut out = String::new();
+    for row in array(&value, "records") {
+        let kind = text_of(row, "kind");
+        let text = if kind == "feature" {
+            text_of(row, "title")
+        } else {
+            text_of(row, "body")
+        };
+        let state = if row.get("stale").is_some() {
+            "stale"
+        } else {
+            "current"
+        };
+        let one_line: String = text
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        out += &format!("{}\t{kind}\t{state}\t{one_line}\n", text_of(row, "id"));
     }
     out
 }

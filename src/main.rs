@@ -176,6 +176,61 @@ enum Command {
         #[command(subcommand)]
         command: PersonalCommand,
     },
+    /// Notes and features that people write on facts. Without a command, list them.
+    Knowledge {
+        /// Absolute path inside the checkout. Defaults to the current directory.
+        #[arg(long, global = true)]
+        path: Option<PathBuf>,
+        /// Workspace to use when the path is registered in several.
+        #[arg(long, global = true)]
+        workspace: Option<String>,
+        /// Print the answer body as the service sent it.
+        #[arg(long, global = true)]
+        json: bool,
+        /// Who wrote it, shown on the record. Defaults to cli, and an edit keeps the author.
+        #[arg(long, global = true)]
+        by: Option<String>,
+        #[command(subcommand)]
+        command: Option<KnowledgeCommand>,
+    },
+}
+
+#[derive(Subcommand)]
+enum KnowledgeCommand {
+    /// Write a note on facts. Up to 1000 characters.
+    Note {
+        text: String,
+        /// A fact key, a handle from an earlier answer, or path:start-end. Repeatable.
+        #[arg(long = "about")]
+        about: Vec<String>,
+    },
+    /// Write a feature: a title with the facts that belong to it, and an optional text.
+    Feature {
+        title: String,
+        /// Up to 1000 characters.
+        #[arg(long)]
+        text: Option<String>,
+        /// A fact key, a handle from an earlier answer, or path:start-end. Repeatable.
+        #[arg(long = "about")]
+        about: Vec<String>,
+    },
+    /// Change a record. What is left out stays. Saving again confirms its evidence.
+    Edit {
+        /// The record id, as the list shows it.
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        text: Option<String>,
+        /// Replaces the facts the record cites. Repeatable.
+        #[arg(long = "about")]
+        about: Vec<String>,
+    },
+    /// Forget a record and what it cites.
+    Forget {
+        /// The record id.
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -417,6 +472,134 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::Personal { command } => personal(&state_dir, command),
+        Command::Knowledge {
+            path,
+            workspace,
+            json,
+            by,
+            command,
+        } => knowledge(&state_dir, path, workspace, json, by, command),
+    }
+}
+
+/// The record commands. Each one asks the running service, which checks and stores the record.
+fn knowledge(
+    state_dir: &Path,
+    path: Option<PathBuf>,
+    workspace: Option<String>,
+    json: bool,
+    by: Option<String>,
+    command: Option<KnowledgeCommand>,
+) -> Result<(), String> {
+    let path = checkout_path(path.as_ref())?;
+    let mut scope = json!({"path": path});
+    match (by, &command) {
+        (Some(by), _) => scope["by"] = json!(by),
+        (None, Some(KnowledgeCommand::Edit { .. })) => {}
+        (None, _) => scope["by"] = json!("cli"),
+    }
+    if let Some(workspace) = &workspace {
+        scope["workspace"] = json!(workspace);
+    }
+    let mut params = vec![("path", path.clone())];
+    if let Some(workspace) = &workspace {
+        params.push(("workspace", workspace.clone()));
+    }
+    let saved = |answer: String| -> Result<(), String> {
+        if json {
+            println!("{answer}");
+        } else {
+            let made: Value = serde_json::from_str(&answer).map_err(|error| error.to_string())?;
+            println!("saved {}", made["id"].as_str().unwrap_or_default());
+        }
+        Ok(())
+    };
+    match command {
+        None => {
+            let answer = call(state_dir, "GET", "/api/knowledge", &params, None)?;
+            if json {
+                println!("{answer}");
+            } else {
+                print!("{}", cli::render_knowledge(&answer));
+            }
+            Ok(())
+        }
+        Some(KnowledgeCommand::Note { text, about }) => {
+            let mut body = scope;
+            body["kind"] = json!("note");
+            body["body"] = json!(text);
+            body["about"] = json!(about);
+            saved(call(
+                state_dir,
+                "POST",
+                "/api/knowledge/save",
+                &[],
+                Some(&body),
+            )?)
+        }
+        Some(KnowledgeCommand::Feature { title, text, about }) => {
+            let mut body = scope;
+            body["kind"] = json!("feature");
+            body["title"] = json!(title);
+            if let Some(text) = text {
+                body["body"] = json!(text);
+            }
+            body["about"] = json!(about);
+            saved(call(
+                state_dir,
+                "POST",
+                "/api/knowledge/save",
+                &[],
+                Some(&body),
+            )?)
+        }
+        Some(KnowledgeCommand::Edit {
+            id,
+            title,
+            text,
+            about,
+        }) => {
+            // The revision the list shows is the one the change is made against.
+            let listed: Value =
+                serde_json::from_str(&call(state_dir, "GET", "/api/knowledge", &params, None)?)
+                    .map_err(|error| error.to_string())?;
+            let row = listed["records"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["id"] == id.as_str()))
+                .ok_or("no such record")?;
+            let mut body = scope;
+            body["id"] = json!(id);
+            body["revision"] = row["revision"].clone();
+            if let Some(title) = title {
+                body["title"] = json!(title);
+            }
+            if let Some(text) = text {
+                body["body"] = json!(text);
+            }
+            if !about.is_empty() {
+                body["about"] = json!(about);
+            }
+            saved(call(
+                state_dir,
+                "POST",
+                "/api/knowledge/save",
+                &[],
+                Some(&body),
+            )?)
+        }
+        Some(KnowledgeCommand::Forget { id }) => {
+            let mut body = json!({"path": scope["path"], "id": id});
+            if let Some(workspace) = &workspace {
+                body["workspace"] = json!(workspace);
+            }
+            let answer = call(state_dir, "POST", "/api/knowledge/forget", &[], Some(&body))?;
+            if json {
+                println!("{answer}");
+            } else {
+                println!("forgot {id}");
+            }
+            Ok(())
+        }
     }
 }
 

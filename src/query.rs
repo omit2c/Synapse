@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::budget::{self, Fitted};
 use crate::graph::{self, Edge, Link, Location, LOCATIONS};
+use crate::knowledge::{self, Shown};
 use crate::map;
 use crate::registry::{Checkout, Registry, ResolveError};
 use crate::uses;
@@ -577,21 +578,43 @@ fn gather(
             } else {
                 Dir::Backward
             };
-            let mut subjects = match &subject_handle {
-                Some(record) => fact_of_handle(&tx, &checkout.id, record).map_err(internal)?,
-                None => subject(&tx, &checkout.id, &search.text).map_err(internal)?,
+            let (mut subjects, feature) = match &subject_handle {
+                Some(record) => (
+                    fact_of_handle(&tx, &checkout.id, record).map_err(internal)?,
+                    None,
+                ),
+                None => subjects_of(&tx, &checkout.id, &search.text).map_err(internal)?,
             };
-            let chosen = choose(&mut subjects, &within);
-            hint = match subjects.as_slice() {
-                [] => Some(SUBJECT_NOTHING.to_string()),
-                [only] if only.kind == "file" => Some(FILE_NOTHING.to_string()),
-                [_] => chosen,
-                _ => Some(SUBJECT_SEVERAL.to_string()),
+            let chosen = match feature {
+                Some(_) => None,
+                None => choose(&mut subjects, &within),
+            };
+            hint = match (&feature, subjects.as_slice()) {
+                (Some((title, gone)), _) => Some(feature_said(title, *gone, dir)),
+                (None, []) => Some(SUBJECT_NOTHING.to_string()),
+                (None, [only]) if only.kind == "file" => Some(FILE_NOTHING.to_string()),
+                (None, [_]) => chosen,
+                (None, _) => Some(SUBJECT_SEVERAL.to_string()),
+            };
+            // A feature's facts are listed for impact and walked together for explore.
+            let listed = match &feature {
+                Some(_) => dir == Dir::Backward,
+                None => subjects.len() > 1,
             };
             match subjects.len() {
                 0 => (Vec::new(), false),
                 1 if subjects[0].kind == "file" => (plain(subjects), false),
-                1 => {
+                _ if listed => (
+                    subjects
+                        .into_iter()
+                        .map(|loc| Node {
+                            ambiguous: true,
+                            ..Node::root(loc)
+                        })
+                        .collect(),
+                    false,
+                ),
+                _ => {
                     let members = if dir == Dir::Backward {
                         members_of(&tx, &checkout.id, &subjects[0].key).map_err(internal)?
                     } else {
@@ -635,16 +658,6 @@ fn gather(
                     }
                     (nodes, limited || (deeper && !whole))
                 }
-                _ => (
-                    subjects
-                        .into_iter()
-                        .map(|loc| Node {
-                            ambiguous: true,
-                            ..Node::root(loc)
-                        })
-                        .collect(),
-                    false,
-                ),
             }
         }
     };
@@ -673,8 +686,8 @@ fn gather(
                 entries.push(Entry::gap(index, &node.loc.path, start, end, &reason));
             }
         }
-        for note in graph::annotations_in(&tx, &checkout.id, &node.loc.key).map_err(internal)? {
-            entries.push(Entry::note(index, &note.body, &note.origin, note.stale));
+        for note in knowledge::shown_in(&tx, &checkout.id, &node.loc.key).map_err(internal)? {
+            entries.push(Entry::note(index, &note));
         }
     }
     drop(handles_guard);
@@ -979,9 +992,15 @@ impl Entry {
         }
     }
 
-    fn note(from: usize, body: &str, origin: &str, stale: bool) -> Entry {
-        let mut value = json!({"from": from, "body": body, "origin": origin});
-        if stale {
+    fn note(from: usize, note: &Shown) -> Entry {
+        let mut value = json!({"from": from, "origin": note.origin});
+        if note.kind == "feature" {
+            value["feature"] = json!(note.title);
+        }
+        if !note.body.is_empty() {
+            value["body"] = json!(note.body);
+        }
+        if note.stale {
             value["stale"] = json!(true);
         }
         Entry {
@@ -1237,6 +1256,48 @@ fn subject(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<Ve
     drop_exports(conn, checkout, named, &matched)
 }
 
+/// What explore and impact start from: the facts, and for a feature its title and its gone keys.
+type Subjects = (Vec<Location>, Option<(String, usize)>);
+
+/// The subjects of explore or impact, and for a feature its title with how many of its keys are
+/// gone. `feature:` names a feature. A bare title is one only when no fact fits the text.
+fn subjects_of(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<Subjects> {
+    if let Some(title) = feature_title(text) {
+        return Ok(match knowledge::feature_facts(conn, checkout, title)? {
+            Some((facts, gone)) => (facts, Some((title.to_string(), gone))),
+            None => (Vec::new(), None),
+        });
+    }
+    let found = subject(conn, checkout, text)?;
+    if !found.is_empty() {
+        return Ok((found, None));
+    }
+    Ok(match knowledge::feature_facts(conn, checkout, text)? {
+        Some((facts, gone)) => (facts, Some((text.to_string(), gone))),
+        None => (found, None),
+    })
+}
+
+/// The title after `feature:`, which may be in any case.
+fn feature_title(text: &str) -> Option<&str> {
+    let head = text.get(..8)?;
+    head.eq_ignore_ascii_case("feature:")
+        .then(|| text[8..].trim())
+}
+
+fn feature_said(title: &str, gone: usize, dir: Dir) -> String {
+    let mut said = match dir {
+        Dir::Forward => format!("`{title}` is a feature, so the walk starts from each of its facts."),
+        Dir::Backward => format!(
+            "`{title}` is a feature, so no fact is walked. Ask again with the key of one of its facts."
+        ),
+    };
+    if gone > 0 {
+        said += &format!(" {gone} of its facts are gone from the index.");
+    }
+    said
+}
+
 /// Facts whose key ends in `text`, written the way source code and people write it: `=>`, `->`
 /// and `::` stand for `#`, a TypeScript file may keep its extension, and case does not count. So
 /// `zcl_order=>submit` and `lib/auth.tsx#useUser` name one method and one constant.
@@ -1343,6 +1404,19 @@ fn find(
         &sql,
         params![checkout, text, length, graph::phrase(text)],
     )?;
+    // Facts of a feature whose title contains the text are candidates too.
+    let titled = knowledge::titled_keys(conn, checkout, text)?;
+    let exact: HashSet<String> = titled
+        .iter()
+        .filter(|(_, exact)| *exact)
+        .map(|(key, _)| key.clone())
+        .collect();
+    let mut known: HashSet<String> = found.iter().map(|loc| loc.key.clone()).collect();
+    for (key, _) in &titled {
+        if known.insert(key.clone()) {
+            found.extend(facts_by_key(conn, checkout, key)?);
+        }
+    }
     let lowered = text.to_ascii_lowercase();
     let rank = |loc: &Location| -> u8 {
         let name = loc.name.to_ascii_lowercase();
@@ -1350,7 +1424,7 @@ fn find(
             0
         } else if loc.name == text {
             1
-        } else if name == lowered {
+        } else if name == lowered || exact.contains(&loc.key) {
             2
         } else if name.starts_with(&lowered) {
             3
@@ -1784,6 +1858,15 @@ fn context(
             ident(loc),
         )
     });
+    // The facts of a feature whose title words are all in the task come first.
+    let mut titled = Vec::new();
+    for key in knowledge::keys_of_titles_in(conn, checkout, &words)? {
+        titled.extend(facts_by_key(conn, checkout, &key)?);
+    }
+    let titled_idents: HashSet<Ident> = titled.iter().map(ident).collect();
+    seeds.retain(|loc| !titled_idents.contains(&ident(loc)));
+    titled.append(&mut seeds);
+    let mut seeds = titled;
     seeds.truncate(5);
 
     let mut limited = false;
