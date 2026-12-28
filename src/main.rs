@@ -81,6 +81,16 @@ enum Command {
         #[command(flatten)]
         shared: Shared,
     },
+    /// Show the shortest way from one fact to another over the links, and its weakest link.
+    Route {
+        from: String,
+        to: String,
+        /// Follow only the links that move data, such as reads, writes and projections.
+        #[arg(long)]
+        data: bool,
+        #[command(flatten)]
+        shared: Shared,
+    },
     /// Find the facts a task in words touches, with their neighbours.
     Context {
         text: String,
@@ -286,6 +296,21 @@ fn run(cli: Cli) -> Result<(), String> {
         } => {
             let params = shared_params(&shared, walk_params(text, depth, data))?;
             ask(&state_dir, "/api/impact", &params, shared.json)
+        }
+        Command::Route {
+            from,
+            to,
+            data,
+            shared,
+        } => {
+            let mut params = walk_params(from, None, data);
+            params.push(("to", to));
+            ask(
+                &state_dir,
+                "/api/route",
+                &shared_params(&shared, params)?,
+                shared.json,
+            )
         }
         Command::Context { text, shared } => {
             let params = shared_params(&shared, vec![("q", text)])?;

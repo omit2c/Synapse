@@ -195,6 +195,31 @@ test("links that move data have their own line and can stand alone", async ({ pa
   await expect(usedBy.filter({ hasText: "handled-by" }).first()).toBeVisible();
 });
 
+test("a route runs from a chosen fact to one found by search", async ({ page, svc }) => {
+  await signIn(page, svc);
+  const checkout = await register(page, svc, "shipping");
+  await openView(page, svc, { c: checkout, in: "app/webapp/manifest.json", at: SHIPPING_APP });
+  await page.getByRole("button", { name: "Route to…" }).click();
+  const search = page.getByRole("combobox", { name: "Route from webapp to" });
+  await expect(search).toBeFocused();
+  await search.fill("ZSHIPMENT");
+  await page.getByRole("listbox", { name: "Search results" }).getByRole("option").filter({ hasText: "erp/zshipment" }).click();
+
+  await expect(page).toHaveURL(/to=sap/);
+  const route = page.getByRole("listbox", { name: "Stations" }).getByRole("option");
+  await expect(route.first()).toContainText("webapp");
+  await expect(route.last()).toContainText("ZSHIPMENT");
+  await expect(route.first()).toBeFocused();
+  await expect(page.getByText("Each link is confirmed.")).toBeVisible();
+  // The map shows the same stations, and the way to a chosen one is lit.
+  await expect(page.locator(".station")).toHaveCount(await route.count());
+  await route.last().click();
+  await expect(page.locator(".station[data-lit]")).toHaveCount(await route.count());
+
+  await openView(page, svc, { c: checkout, trace: SHIPPING_APP, to: "sap:CRM/DATA/ZSHIPMENT" });
+  await expect(page.getByText("No route between acme.shipment and ZSHIPMENT.")).toBeVisible();
+});
+
 test("keyboard-only path moves the selection and opens a fact", async ({ page, svc }) => {
   await signIn(page, svc);
   const checkout = await register(page, svc, "shop");

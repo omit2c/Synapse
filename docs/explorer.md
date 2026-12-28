@@ -41,11 +41,12 @@ The map is drawn like a transit plan: small cards are the stations, and lines co
 - Stations without links in the view stand below the plan.
 - A gap is something the analysis could not follow. The detail panel lists gaps and the place where the evidence ends.
 
-There are three views, and the address holds the current one, so back, forward and reload work:
+There are four views, and the address holds the current one, so back, forward and reload work:
 
 - **Folder** (`in=`): the folders and files inside a folder, and the links between them. A folder that holds only one folder opens as that one.
 - **File** (`in=`): the facts of one file, and the places they link to.
 - **Trace** (`trace=`): what a fact uses, to the right, and what uses it, to the left. It follows up to 8 links, enough to get from a SAP app's manifest to its tables, and at most 6000 tokens of answer for each side. A fact on both sides is listed on both. "stops here" marks a name that could not be resolved. A trace shows what a change could reach; it does not prove that a path runs.
+- **Route** (`trace=` and `to=`): the shortest way from one fact to another. Choose a fact, press `Route to…` and search for the end. The outline says over how many links the one uses the other and which link is the weakest. When there is no way it says that instead of guessing.
 
 `at=` is the selected entry in any of them. `links=data`, or the button `Data only` on the map, leaves only the links that move data. In a folder that shows how the parts of a project pass data on, in a trace where the data of a fact comes from and ends up. An association offers a way to data but does not move any, so it is left out.
 
@@ -77,6 +78,6 @@ On a phone the outline sits below the map and the details open as a sheet.
 - `links`: `from`, `to`, `count`, `possible` (dashed when true) and `data` (true when at least one of the links moves data). With `links=data` only those are listed. The two ends are positions in `groups` or `items`, continued by `outside`.
 - `omitted`: how many entries were left out of the view.
 
-The explorer uses the same query routes as the command line and the MCP adapter for details: `/api/find`, `/api/explore`, `/api/impact` and `/api/expand`. See [queries](query.md). `/api/expand` takes a handle and a budget only; a path or workspace is refused with status 400.
+The explorer uses the same query routes as the command line and the MCP adapter for details: `/api/find`, `/api/explore`, `/api/impact`, `/api/route` and `/api/expand`. See [queries](query.md). `/api/expand` takes a handle and a budget only; a path or workspace is refused with status 400.
 
 Every request from the page is same-origin and needs the session cookie. The service sends a Content-Security-Policy that allows only itself, so the page loads no outside fonts, scripts or images.

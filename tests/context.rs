@@ -396,6 +396,97 @@ fn links_that_move_data_leave_out_code_that_only_calls() {
 }
 
 #[test]
+fn a_route_runs_from_the_user_to_the_used_and_names_its_weakest_link() {
+    let fixture = Fixture::open("shipping", "route");
+    let handles = handles();
+    let route = |from: &str, to: &str, more: &[(&str, &str)]| {
+        let mut asked = vec![("q", from), ("to", to), ("budget", "5000")];
+        asked.extend(more);
+        ok(&fixture, &handles, "route", &asked)
+    };
+    let (app, table) = ("fiori:app/webapp", "sap:ERP/DATA/ZSHIPMENT");
+    let there = route(app, table, &[]);
+    let way = keys(&there);
+    assert_eq!(
+        (way[0].as_str(), way.last().unwrap().as_str()),
+        (app, table)
+    );
+    for (at, item) in there["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .skip(1)
+    {
+        assert_eq!(item["from"], at - 1);
+        assert!(item["via"].is_string() && item["seen"].is_string());
+    }
+    assert!(
+        there["hint"].as_str().unwrap().contains("is confirmed."),
+        "{there}"
+    );
+    // Asked the other way round, it is the same route.
+    assert_eq!(keys(&route(table, app, &[])), way);
+
+    // The other system has a table of the same name, and no link leads there.
+    let none = route(app, "sap:CRM/DATA/ZSHIPMENT", &[]);
+    let hint = none["hint"].as_str().unwrap();
+    assert!(
+        keys(&none).is_empty() && hint.starts_with("No route between"),
+        "{none}"
+    );
+
+    let action = "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT";
+    assert_eq!(keys(&route(action, table, &[])).len(), 3);
+    assert!(keys(&route(action, table, &[("links", "data")])).is_empty());
+    let nothing = route(app, "nowhere at all", &[]);
+    assert!(nothing["hint"]
+        .as_str()
+        .unwrap()
+        .starts_with("`nowhere at all`"));
+
+    for asked in [vec![("q", app)], vec![("q", app), ("to", "")]] {
+        assert_eq!(ask(&fixture, &handles, "route", &asked).status, 400);
+    }
+}
+
+#[test]
+fn a_route_prefers_confirmed_links_over_a_shorter_unclear_way() {
+    let fixture = Fixture::open("shop", "route-unclear");
+    let file = |path: &str, text: &str| write(&fixture.root, path, text);
+    file("amb/a.ts", "export function pick() {\n}\n");
+    file("amb/b.ts", "export function pick() {\n}\n");
+    file(
+        "amb/index.ts",
+        "export * from \"./a\";\nexport * from \"./b\";\n",
+    );
+    file(
+        "amb/step.ts",
+        "import { pick } from \"./a\";\nexport function step() {\n  pick();\n}\n",
+    );
+    let run = "import { pick } from \"./index\";\nimport { step } from \"./step\";\nexport function run() {\n  pick();\n  step();\n}\n";
+    file("amb/use.ts", run);
+    fixture.index();
+    let handles = handles();
+    let asked = [("q", "ts:amb/use#run"), ("to", "ts:amb/a#pick")];
+    let sure = ok(&fixture, &handles, "route", &asked);
+    assert_eq!(
+        keys(&sure),
+        ["ts:amb/use#run", "ts:amb/step#step", "ts:amb/a#pick"]
+    );
+
+    file("amb/use.ts", &run.replace("  step();\n", ""));
+    fixture.index();
+    let unclear = ok(&fixture, &handles, "route", &asked);
+    assert_eq!(keys(&unclear), ["ts:amb/use#run", "ts:amb/a#pick"]);
+    let hint = unclear["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("possibly uses") && hint.contains("run to pick"),
+        "{hint}"
+    );
+}
+
+#[test]
 fn impact_of_a_class_goes_through_its_members() {
     let fixture = Fixture::open("shipping", "impact-class");
     let handles = handles();

@@ -1,10 +1,11 @@
-//! Questions asked of the index: find, explore, impact, context and expand.
+//! Questions asked of the index: find, explore, impact, context, route and expand.
 //!
 //! Every answer is one JSON body that fits its budget. The service, the CLI and the MCP adapter
 //! all send the same request and print the same body. The database lock is held while the
 //! answer is gathered, and released before it is packed or a file is read.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -29,6 +30,8 @@ const NODE_LIMIT: usize = 500;
 /// The most edges one node may follow. Reaching it sets `limited`.
 const EDGE_LIMIT: usize = 50;
 const DEPTH_MAX: u32 = 12;
+// ponytail: a route is searched for from one end, for at most this long each way, and then the answer says that the search is unfinished. Upgrade path: search from both ends.
+const ROUTE_TIME: Duration = Duration::from_secs(1);
 /// The most lines listed for one file. The rest is counted.
 const LINES_SHOWN: usize = 20;
 const BUDGET_MAX: u64 = 20_000;
@@ -50,6 +53,7 @@ pub struct Params {
     depth: Option<String>,
     within: Option<String>,
     links: Option<String>,
+    to: Option<String>,
 }
 
 /// An HTTP status and a JSON body. Errors are bodies with an `error` field.
@@ -187,6 +191,7 @@ enum Kind {
     Explore,
     Impact,
     Context,
+    Route,
 }
 
 enum Request {
@@ -199,6 +204,7 @@ enum Request {
         snapshot: Option<String>,
         depth: u32,
         data: bool,
+        to: Option<String>,
     },
     Expand {
         handle: String,
@@ -252,6 +258,7 @@ impl Request {
                 || params.tokenizer.is_some()
                 || params.depth.is_some()
                 || params.links.is_some()
+                || params.to.is_some()
                 || params.q.is_some()
             {
                 return Err(reason(400, "expand takes handle and budget only"));
@@ -273,6 +280,7 @@ impl Request {
             "/api/explore" => Kind::Explore,
             "/api/impact" => Kind::Impact,
             "/api/context" => Kind::Context,
+            "/api/route" => Kind::Route,
             _ => return Err(reason(404, "not found")),
         };
         if let Some(tokenizer) = &params.tokenizer {
@@ -303,8 +311,21 @@ impl Request {
             _ => DEPTH_MAX,
         };
         let data = only_data(params.links.as_deref())?;
-        if data && !matches!(kind, Kind::Explore | Kind::Impact) {
-            return Err(reason(400, "links applies to explore, impact and map"));
+        if data && !matches!(kind, Kind::Explore | Kind::Impact | Kind::Route) {
+            return Err(reason(
+                400,
+                "links applies to explore, impact, route and map",
+            ));
+        }
+        match (kind == Kind::Route, &params.to) {
+            (true, None) => return Err(reason(400, "to is required")),
+            (false, Some(_)) => return Err(reason(400, "to is a parameter of route only")),
+            (_, Some(to))
+                if to.is_empty() || to.chars().count() > QUERY_MAX || to.contains('\0') =>
+            {
+                return Err(reason(400, "to must be 1 to 256 characters"));
+            }
+            _ => {}
         }
         if let Some(snapshot) = &params.snapshot {
             let valid = (16..=64).contains(&snapshot.len())
@@ -326,6 +347,7 @@ impl Request {
                 .map(|snapshot| snapshot.to_ascii_lowercase()),
             depth,
             data,
+            to: params.to,
         })
     }
 }
@@ -334,7 +356,13 @@ impl Request {
 pub fn is_route(path: &str) -> bool {
     matches!(
         path,
-        "/api/find" | "/api/explore" | "/api/impact" | "/api/context" | "/api/expand" | "/api/map"
+        "/api/find"
+            | "/api/explore"
+            | "/api/impact"
+            | "/api/context"
+            | "/api/route"
+            | "/api/expand"
+            | "/api/map"
     )
 }
 
@@ -364,6 +392,7 @@ pub fn answer(registry: &Registry, handles: &Mutex<Handles>, principal: &str, ur
             snapshot,
             depth,
             data,
+            to,
         } => search(
             registry,
             handles,
@@ -377,6 +406,7 @@ pub fn answer(registry: &Registry, handles: &Mutex<Handles>, principal: &str, ur
                 snapshot,
                 depth,
                 data,
+                to,
             },
         ),
         Request::Expand { handle, budget } => expand(registry, handles, principal, &handle, budget),
@@ -391,6 +421,7 @@ fn map(registry: &Registry, handles: &Mutex<Handles>, principal: &str, params: P
         &params.snapshot,
         &params.tokenizer,
         &params.depth,
+        &params.to,
     ];
     if others.iter().any(|other| other.is_some()) {
         return reason(400, "map takes path, workspace, within and links only");
@@ -423,6 +454,8 @@ struct Search {
     depth: u32,
     /// Follow only the links that move data.
     data: bool,
+    /// Where a route ends.
+    to: Option<String>,
 }
 
 pub(crate) fn resolve_error(error: ResolveError) -> Reply {
@@ -532,6 +565,12 @@ fn gather(
             }
             (nodes, limited)
         }
+        Kind::Route => {
+            let (nodes, limited, said) =
+                route(&tx, &checkout.id, search, &within).map_err(internal)?;
+            hint = Some(said);
+            (nodes, limited)
+        }
         Kind::Explore | Kind::Impact => {
             let dir = if search.kind == Kind::Explore {
                 Dir::Forward
@@ -544,9 +583,7 @@ fn gather(
             };
             // The path the caller asked from chooses between facts of one name.
             let named = subjects.len();
-            if subjects.iter().any(|loc| inside(&loc.path, &within)) {
-                subjects.retain(|loc| inside(&loc.path, &within));
-            }
+            prefer_inside(&mut subjects, &within);
             hint = match (subjects.len(), named - subjects.len()) {
                 (0, _) => Some(SUBJECT_NOTHING.to_string()),
                 (1, 0) => None,
@@ -722,13 +759,7 @@ fn ends_of(nodes: &[Node]) -> Vec<Entry> {
         .iter()
         .filter(|node| node.end || (node.depth > 0 && border(node)))
         .collect();
-    found.sort_by_key(|node| {
-        (
-            is_test(&node.loc),
-            !border(node),
-            std::cmp::Reverse(node.depth),
-        )
-    });
+    found.sort_by_key(|node| (is_test(&node.loc), !border(node), Reverse(node.depth)));
     let mut files: Vec<(&Location, BTreeSet<u32>)> = Vec::new();
     for Node { loc, .. } in found {
         match files
@@ -788,6 +819,13 @@ fn inside(path: &str, within: &str) -> bool {
         || path
             .strip_prefix(within)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The path asked from chooses between facts of one name.
+fn prefer_inside(facts: &mut Vec<Location>, within: &str) {
+    if facts.iter().any(|loc| inside(&loc.path, within)) {
+        facts.retain(|loc| inside(&loc.path, within));
+    }
 }
 
 fn stale(current: &str) -> Reply {
@@ -1297,13 +1335,12 @@ fn find(
     Ok((found.into_iter().take(NODE_LIMIT).collect(), limited))
 }
 
-/// Edges followed from (forward) or into (backward) the fact `loc`, in order, at most `EDGE_LIMIT`.
-fn edges_of(
+/// Edges followed from (forward) or into (backward) the fact `loc`, in order.
+fn links_of(
     conn: &Connection,
     checkout: &str,
     loc: &Location,
     (dir, data): (Dir, bool),
-    limited: &mut bool,
 ) -> rusqlite::Result<Vec<Link>> {
     let mut links = match dir {
         Dir::Forward => graph::links(conn, checkout, "source_key", &loc.key)?,
@@ -1336,6 +1373,18 @@ fn edges_of(
             child(link),
         )
     });
+    Ok(links)
+}
+
+/// The first links of a fact, up to [`EDGE_LIMIT`].
+fn edges_of(
+    conn: &Connection,
+    checkout: &str,
+    loc: &Location,
+    way: (Dir, bool),
+    limited: &mut bool,
+) -> rusqlite::Result<Vec<Link>> {
+    let mut links = links_of(conn, checkout, loc, way)?;
     if links.len() > EDGE_LIMIT {
         *limited = true;
         links.truncate(EDGE_LIMIT);
@@ -1488,6 +1537,150 @@ fn walk(
     Ok((nodes, limited, deeper))
 }
 
+/// The route between the two facts of the search, whether a limit cut it short, and what to say about
+/// it. The first is asked to use the second, and if it does not, the other way round.
+fn route(
+    conn: &Connection,
+    checkout: &str,
+    search: &Search,
+    within: &str,
+) -> rusqlite::Result<(Vec<Node>, bool, String)> {
+    let mut ends = Vec::new();
+    for text in [Some(&search.text), search.to.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        let mut found = subject(conn, checkout, text)?;
+        prefer_inside(&mut found, within);
+        match found.len() {
+            0 => return Ok((Vec::new(), false, format!("`{text}`: {SUBJECT_NOTHING}"))),
+            1 => ends.extend(found),
+            _ => {
+                let nodes = found.into_iter().map(|loc| Node {
+                    ambiguous: true,
+                    ..Node::root(loc)
+                });
+                return Ok((
+                    nodes.collect(),
+                    false,
+                    format!("`{text}`: {SUBJECT_SEVERAL}"),
+                ));
+            }
+        }
+    }
+    let mut limited = false;
+    for (user, used) in [(0, 1), (1, 0)] {
+        let found = steps(
+            conn,
+            checkout,
+            &ends[user],
+            &ends[used],
+            search.data,
+            &mut limited,
+        )?;
+        let Some(nodes) = found else { continue };
+        let (user, used) = (&ends[user].name, &ends[used].name);
+        let unclear: Vec<String> = (1..nodes.len())
+            .filter(|at| nodes[*at].ambiguous)
+            .map(|at| format!("{} to {}", nodes[at - 1].loc.name, nodes[at].loc.name))
+            .collect();
+        let over = match nodes.len() {
+            1 => String::new(),
+            2 => "directly".to_string(),
+            count => format!("over {} links", count - 1),
+        };
+        let said = match unclear.as_slice() {
+            _ if nodes.len() == 1 => {
+                format!("`{user}` and `{used}` are one, or one is a part of the other.")
+            }
+            [] => format!("`{user}` uses `{used}` {over}. Each link is confirmed."),
+            unclear => format!(
+                "`{user}` possibly uses `{used}` {over}. Weakest, because the name there fits several facts: {}.",
+                unclear.join(", ")
+            ),
+        };
+        // A route that was found is whole, whatever else was left out.
+        return Ok((nodes, false, said));
+    }
+    let mut said = format!(
+        "No route between `{}` and `{}`. Over the links of the index neither uses the other.",
+        ends[0].name, ends[1].name
+    );
+    if limited {
+        said += " The search reached a limit, so there may be one.";
+    }
+    Ok((Vec::new(), limited, said))
+}
+
+/// The way from `user` to `used` or one of its members, along the links. A way with fewer unclear
+/// links wins over a shorter one. A way that starts at a member of `user` comes after one that starts
+/// at `user` itself.
+fn steps(
+    conn: &Connection,
+    checkout: &str,
+    user: &Location,
+    used: &Location,
+    data: bool,
+    limited: &mut bool,
+) -> rusqlite::Result<Option<Vec<Node>>> {
+    let whole = |loc: &Location| -> rusqlite::Result<Vec<Location>> {
+        let mut parts = vec![loc.clone()];
+        parts.extend(members_of(conn, checkout, &loc.key)?);
+        Ok(parts)
+    };
+    let goals: HashSet<Ident> = whole(used)?.iter().map(ident).collect();
+    // `from` points into this list until the way is known.
+    let mut reached: Vec<Node> = whole(user)?.into_iter().map(Node::root).collect();
+    let mut queue: BinaryHeap<_> = (0..reached.len())
+        .map(|at| Reverse((0, at > 0, 0, at)))
+        .collect();
+    let mut visited = HashSet::new();
+    let started = Instant::now();
+    while let Some(Reverse((unclear, part, length, at))) = queue.pop() {
+        let loc = reached[at].loc.clone();
+        if goals.contains(&ident(&loc)) {
+            let mut way = Vec::new();
+            let mut next = Some(at);
+            while let Some(at) = next {
+                next = reached[at].from;
+                way.push(reached[at].clone());
+            }
+            way.reverse();
+            for (at, node) in way.iter_mut().enumerate() {
+                node.from = at.checked_sub(1);
+            }
+            return Ok(Some(way));
+        }
+        if !visited.insert(ident(&loc)) {
+            continue;
+        }
+        if started.elapsed() > ROUTE_TIME {
+            *limited = true;
+            break;
+        }
+        let links = links_of(conn, checkout, &loc, (Dir::Forward, data))?;
+        for child in children_of(conn, checkout, &links, Dir::Forward, &mut Vec::new())? {
+            if visited.contains(&ident(&child.loc)) {
+                continue;
+            }
+            queue.push(Reverse((
+                unclear + u32::from(child.ambiguous),
+                part,
+                length + 1,
+                reached.len(),
+            )));
+            reached.push(Node {
+                via: Some(child.via),
+                from: Some(at),
+                seen: Some(child.seen),
+                ambiguous: child.ambiguous,
+                ..Node::root(child.loc)
+            });
+        }
+    }
+    Ok(None)
+}
+
 // ponytail: tests are told by their path, so `latest.ts` counts as one and is only listed later. Upgrade path: a fact property set by the analyzers.
 fn is_test(loc: &Location) -> bool {
     let path = loc.path.to_ascii_lowercase();
@@ -1544,7 +1737,7 @@ fn context(
             !spelled.contains(&name),
             is_test(loc),
             !inside(&loc.path, within),
-            std::cmp::Reverse(count),
+            Reverse(count),
             name.len(),
             ident(loc),
         )

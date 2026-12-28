@@ -17,7 +17,7 @@ import {
   type Status,
 } from "./api";
 import { fileModel, fileOf, folderModel, parentOf, shortName, systemLabel, traceModel, type Model, type Trace } from "./layout";
-import { fileSections, folderSections, Outline, pickerSections, reachLines, traceSections, type Row, type Section } from "./Outline";
+import { fileSections, folderSections, Outline, pickerSections, reachLines, routeSections, traceSections, type Row, type Section } from "./Outline";
 import { DetailPanel, type Block, type Detail } from "./Source";
 import { Icon } from "./icons";
 import MapView from "./Map";
@@ -35,8 +35,8 @@ const WORDMARK = "text-[17px]/none font-semibold tracking-[-0.02em]";
 const CRUMB = "not-first:before:mr-1 not-first:before:text-muted not-first:before:content-['/']";
 const CRUMB_LINK = "text-muted no-underline [overflow-wrap:anywhere] hover:text-ink hover:underline underline-offset-3 aria-[current=page]:font-medium aria-[current=page]:text-ink";
 
-/** `data` leaves only the links that move data. */
-type View = { c: string | null; in: string; at: string | null; trace: string | null; data: boolean };
+/** With `to` the trace is a route that ends there. `data` leaves only the links that move data. */
+type View = { c: string | null; in: string; at: string | null; trace: string | null; to: string | null; data: boolean };
 
 function readView(): View {
   const params = new URLSearchParams(location.hash.slice(1));
@@ -45,6 +45,7 @@ function readView(): View {
     in: params.get("in") ?? "",
     at: params.get("at") || null,
     trace: params.get("trace") || null,
+    to: params.get("to") || null,
     data: params.get("links") === "data",
   };
 }
@@ -55,6 +56,7 @@ function hashOf(view: Partial<View>): string {
   if (view.in) params.set("in", view.in);
   if (view.at) params.set("at", view.at);
   if (view.trace) params.set("trace", view.trace);
+  if (view.trace && view.to) params.set("to", view.to);
   if (view.data) params.set("links", "data");
   const text = params.toString();
   return text ? `#${text}` : "";
@@ -85,7 +87,8 @@ type Content = {
 };
 
 type MapData = { c: string; data: boolean; body: MapBody };
-type TraceData = { c: string; q: string; data: boolean; explore: Answer; impact: Answer };
+/** A route is in `explore` and has no `impact`. */
+type TraceData = { c: string; q: string; to: string | null; data: boolean; explore: Answer; impact: Answer | null };
 
 function emptyTrace(message: string): Content {
   return {
@@ -100,9 +103,10 @@ function emptyTrace(message: string): Content {
 /** What the outline and the map show for the view. Null while its data is still on the way. */
 function contentOf(view: View, map: MapData | null, traces: TraceData | null): Content | null {
   if (view.trace) {
-    if (!traces || traces.c !== view.c || traces.q !== view.trace) return null;
-    const key = `${view.c}|trace|${view.trace}|${traces.data}`;
+    if (!traces || traces.c !== view.c || traces.q !== view.trace || traces.to !== view.to) return null;
+    const key = `${view.c}|trace|${view.trace}|${view.to}|${traces.data}`;
     const { explore, impact } = traces;
+    if (view.to && (explore.items.length === 0 || explore.items[0].ambiguous)) return { ...emptyTrace(""), sections: routeSections(explore) };
     if (explore.items.length === 0) return emptyTrace("No fact has this name or key.");
     if (explore.items.every((item) => item.ambiguous && item.from === undefined)) {
       return {
@@ -122,7 +126,7 @@ function contentOf(view: View, map: MapData | null, traces: TraceData | null): C
       if (!known) facts.set(row.key, { node: row.item, reach: reachLines(row.item) });
       else if (known.node.at === row.item.at) known.reach.push(...reachLines(row.item));
     }
-    return { model: trace.model, sections: traceSections(trace, explore, impact), facts, places: new Map(), tracing: true };
+    return { model: trace.model, sections: view.to ? routeSections(explore) : traceSections(trace, explore, impact), facts, places: new Map(), tracing: true };
   }
   // The map of the folder before is shown until the new one arrives, but never that of another checkout.
   if (!map || map.c !== view.c) return null;
@@ -168,8 +172,9 @@ export function App() {
 
   const navigate = useCallback((patch: Partial<View>, replace = false) => {
     const previous = viewRef.current;
-    const next: View = { ...previous, ...patch };
-    const moved = next.c !== previous.c || next.in !== previous.in || next.trace !== previous.trace || next.data !== previous.data;
+    // A new trace, or none, ends the route.
+    const next: View = { ...previous, ...("trace" in patch ? { to: null } : {}), ...patch };
+    const moved = next.c !== previous.c || next.in !== previous.in || next.trace !== previous.trace || next.to !== previous.to || next.data !== previous.data;
     const url = `${location.pathname}${location.search}${hashOf(next)}`;
     if (replace || !moved) history.replaceState(null, "", url);
     else history.pushState(null, "", url);
@@ -292,7 +297,7 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mapKey]);
 
-  const traceKey = current && view.trace ? JSON.stringify([current.id, root, workspace, view.trace, view.data, snapshot, reloads]) : null;
+  const traceKey = current && view.trace ? JSON.stringify([current.id, root, workspace, view.trace, view.to, view.data, snapshot, reloads]) : null;
   const [traceData, setTraceData] = useState<TraceData | null>(null);
   const [traceError, setTraceError] = useState<string | null>(null);
 
@@ -301,16 +306,20 @@ export function App() {
     const controller = new AbortController();
     // Depth 8 is the shortest that reaches the SAP table in the shipping fixture; the guide's 3 stops above it.
     const args = { path: root, workspace, q: view.trace, budget: 7500, depth: 8, links: view.data ? "data" : undefined };
-    Promise.all([
-      get<Answer>("explore", args, controller.signal),
-      // Its lists of ends and files come first and is not shown here, so it gets room of its own.
-      get<Answer>("impact", { ...args, budget: 12000 }, controller.signal),
-    ])
+    const { to } = view;
+    const answers: Promise<[Answer, Answer | null]> = to
+      ? get<Answer>("route", { ...args, depth: undefined, to }, controller.signal).then((route) => [route, null])
+      : Promise.all([
+          get<Answer>("explore", args, controller.signal),
+          // Its lists of ends and files come first and are not shown here, so it gets room of its own.
+          get<Answer>("impact", { ...args, budget: 12000 }, controller.signal),
+        ]);
+    answers
       .then(([explore, impact]) => {
         if (controller.signal.aborted) return;
         reloading.current = false;
         setTraceError(null);
-        setTraceData({ c: current.id, q: args.q, data: view.data, explore, impact });
+        setTraceData({ c: current.id, q: args.q, to, data: view.data, explore, impact });
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
@@ -426,13 +435,13 @@ export function App() {
         notes: info?.notes ?? [],
         gaps: info?.gaps ?? [],
         tracing: content.tracing,
-        subject: view.trace === view.at,
+        subject: view.trace === view.at && !view.to,
       };
     }
     const place = content.places.get(view.at);
     if (place) return { type: "place", id: view.at, kind: place.kind, group: place.group };
     return null;
-  }, [failedOpen, current, view.at, view.trace, content, source, facts]);
+  }, [failedOpen, current, view.at, view.trace, view.to, content, source, facts]);
 
   const closeDetail = useCallback(() => {
     const previous = viewRef.current;
@@ -474,6 +483,11 @@ export function App() {
 
   const onBack = () => {
     const previous = viewRef.current;
+    if (previous.trace && previous.to) {
+      navigate({ to: null, at: previous.trace });
+      focusOn(previous.trace);
+      return;
+    }
     if (previous.trace) {
       navigate({ trace: null, at: previous.trace });
       focusOn(previous.trace);
@@ -506,7 +520,9 @@ export function App() {
   // Search
   const [query, setQuery] = useState("");
   const [found, setFound] = useState<{ hits: Node[]; note: string } | null>(null);
-  const hits = found?.hits ?? [];
+  /** The fact a route starts from, while the search is asked for its end. */
+  const [routeFrom, setRouteFrom] = useState<string | null>(null);
+  const hits = (found?.hits ?? []).filter((hit) => routeFrom === null || hit.kind !== "file");
   const [active, setActive] = useState(0);
 
   useEffect(() => {
@@ -540,7 +556,11 @@ export function App() {
     setQuery("");
     setFound(null);
     const file = fileOf(hit.at);
-    if (hit.kind === "file") {
+    if (routeFrom !== null) {
+      setRouteFrom(null);
+      navigate({ trace: routeFrom, to: hit.key, at: null });
+      focusOn(null);
+    } else if (hit.kind === "file") {
       climbing.current = false;
       navigate({ in: file, at: null, trace: null });
       focusOn(null);
@@ -563,6 +583,7 @@ export function App() {
     } else if (event.key === "Escape") {
       setQuery("");
       setFound(null);
+      setRouteFrom(null);
     }
   };
 
@@ -616,7 +637,10 @@ export function App() {
                   aria-label="Checkout"
                   className="min-w-0 max-w-[160px] rounded-lg border border-rule bg-panel px-2 py-1.5 text-[13px] hover:border-ink"
                   value={current.id}
-                  onChange={(event) => navigate({ c: event.target.value, in: "", at: null, trace: null })}
+                  onChange={(event) => {
+                    setRouteFrom(null);
+                    navigate({ c: event.target.value, in: "", at: null, trace: null });
+                  }}
                 >
                   {checkouts.map((checkout) => (
                     <option key={checkout.id} value={checkout.id}>
@@ -636,12 +660,12 @@ export function App() {
                 className="field pl-8.5"
                 type="search"
                 role="combobox"
-                aria-label="Find a fact or path"
+                aria-label={routeFrom === null ? "Find a fact or path" : `Route from ${shortName(routeFrom)} to`}
                 aria-autocomplete="list"
                 aria-expanded={hits.length > 0}
                 aria-controls="results"
                 aria-activedescendant={hits.length > 0 ? `result-${active}` : undefined}
-                placeholder="Find a fact or path"
+                placeholder={routeFrom === null ? "Find a fact or path" : "Where does it end?"}
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 onKeyDown={onSearchKey}
@@ -671,6 +695,14 @@ export function App() {
               )}
               {found && hits.length === 0 && <p className="absolute top-full right-0 left-0 z-[5] m-0 mt-1.5 rounded-xl bg-panel px-3 py-2.5 text-muted shadow-[0_8px_32px_rgba(18,21,30,0.18)]">{found.note}</p>}
             </div>
+            {routeFrom !== null && (
+              <div className={`${NOTICE} flex items-center justify-between gap-3`}>
+                <span className="min-w-0 [overflow-wrap:anywhere]">Route from {shortName(routeFrom)}. Search for its end.</span>
+                <button type="button" className="underline underline-offset-3" onClick={() => setRouteFrom(null)}>
+                  Cancel
+                </button>
+              </div>
+            )}
             {problem && <p className={NOTICE} role="alert">{problem}</p>}
             {current.index?.state === "indexing" && (
               <div className={`${NOTICE} grid gap-1.5`}>
@@ -750,6 +782,10 @@ export function App() {
                   }
                 }}
                 onTrace={(key) => navigate({ trace: key, at: key })}
+                onRoute={(key) => {
+                  setRouteFrom(key);
+                  searchRef.current?.focus();
+                }}
                 onOpenFile={(file, key) => navigate({ in: file, trace: null, at: key })}
                 onMore={() => void showMore()}
               />

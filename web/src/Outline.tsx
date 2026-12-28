@@ -162,6 +162,25 @@ export function traceSections(trace: Trace, uses: Answer | null, impact: Answer 
   return sections;
 }
 
+/** A route from its first station to its last. Every row after the first says which link leads to it. */
+export function routeSections(route: Answer): Section[] {
+  const text = [(route.hint ?? "").replaceAll("`", "")];
+  if (route.omitted.items > 0) text.push(`${plural(route.omitted.items, "item")} not shown.`);
+  return [
+    { heading: "Route", rows: [], text },
+    {
+      heading: "Stations",
+      rows: route.items.map((item) => ({
+        key: item.key,
+        kind: "fact",
+        title: shortName(item.key),
+        meta: `${item.kind} · ${item.at}`,
+        lines: reachLines(item),
+      })),
+    },
+  ];
+}
+
 export function pickerSections(items: Node[]): Section[] {
   return [
     {

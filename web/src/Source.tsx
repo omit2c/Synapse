@@ -39,6 +39,7 @@ type Props = {
   onClose(): void;
   onOpen(): void;
   onTrace(key: string): void;
+  onRoute(key: string): void;
   onOpenFile(file: string, key: string): void;
   onMore(): void;
 };
@@ -55,7 +56,7 @@ export function CodeBlock({ block }: { block: Block }) {
   );
 }
 
-export function DetailPanel({ detail, onClose, onOpen, onTrace, onOpenFile, onMore }: Props) {
+export function DetailPanel({ detail, onClose, onOpen, onTrace, onRoute, onOpenFile, onMore }: Props) {
   const close = (
     <button type="button" className="-mr-1.5 grid size-8 place-items-center rounded-lg text-muted hover:bg-tint hover:text-ink" aria-label="Close" title="Close (Esc)" onClick={onClose}>
       <Icon name="close" />
@@ -150,6 +151,9 @@ export function DetailPanel({ detail, onClose, onOpen, onTrace, onOpenFile, onMo
           Trace
         </button>
         )}
+        <button type="button" className="secondary" onClick={() => onRoute(key)}>
+          Route to…
+        </button>
         {detail.tracing && (
           <button type="button" className="secondary" onClick={() => onOpenFile(file, key)}>
             Show file

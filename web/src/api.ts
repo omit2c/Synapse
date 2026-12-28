@@ -63,7 +63,7 @@ export type Unresolved = { from: number; via: string; to: string; seen: string }
 export type Gap = { from: number; at: string; reason: string };
 export type Note = { from: number; body: string; origin: string; stale?: boolean };
 
-/** `/api/explore`, `/api/impact` and `/api/find`. */
+/** `/api/explore`, `/api/impact`, `/api/route` and `/api/find`. */
 export type Answer = {
   snapshot: string;
   items: Node[];
@@ -73,6 +73,7 @@ export type Answer = {
   omitted: { items: number; unresolved?: number; gaps?: number; notes?: number };
   limited?: boolean;
   state?: string;
+  hint?: string;
 };
 
 export type Source = { snapshot: string; at: string; source: string; next?: string };
