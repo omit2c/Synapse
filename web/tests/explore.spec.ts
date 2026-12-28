@@ -167,6 +167,15 @@ test("shipping trace reaches ZSHIPMENT, never CRM, and says where it stops", asy
   await expect(page.getByText("CRM")).toHaveCount(0);
 });
 
+test("search says which SAP system a result is from", async ({ page, svc }) => {
+  await signIn(page, svc);
+  await openView(page, svc, { c: await register(page, svc, "shipping") });
+  await page.getByRole("combobox", { name: "Find a fact or path" }).fill("acceptShipment");
+  const results = page.getByRole("listbox", { name: "Search results" }).getByRole("option");
+  await expect(results.filter({ hasText: "ERP · " }).first()).toBeVisible();
+  await expect(results.filter({ hasText: "CRM · " }).first()).toBeVisible();
+});
+
 test("keyboard-only path moves the selection and opens a fact", async ({ page, svc }) => {
   await signIn(page, svc);
   const checkout = await register(page, svc, "shop");

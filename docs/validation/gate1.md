@@ -23,7 +23,7 @@ macOS 27.3 on Apple Silicon, `synapse` built with `cargo build --release --locke
 - **A name that does not exist looks like a fact without connections.** *Fixed after the walkthrough.* `explore` and `impact` answer with no items and exit code 0, and do not say that nothing matched. `CheckoutForm#CheckoutForm` hits this too, because a subject has to be the full key, the plain name or a handle.
 - **A name that several apps share is a dead end.** *Fixed after the walkthrough.* `impact` and `explore` list the candidates without saying how to choose one, and a `--path` inside one app does not narrow them. ABAP's own notation, such as `zcl_x=>method`, is not recognised. Agents that asked this way in two public projects went back to text search. With the full key the answers were there.
 - **Nobody can write a note on a fact yet.** Notes are stored, shown and kept, but no command, page or tool creates them. For this walkthrough we wrote two into the scratch database. Curation is planned.
-- **Search results from two SAP systems look alike.** Searching for `acceptShipment` lists the CRM handler first. Only the path tells it apart from the ERP one.
+- **Search results from two SAP systems look alike.** *Fixed after the walkthrough.* Searching for `acceptShipment` lists the CRM handler first. Only the path tells it apart from the ERP one.
 - At 100 tokens an answer has no room for a single item and holds only the counts.
 
 ## Platforms
