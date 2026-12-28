@@ -14,7 +14,7 @@ synapse expand HANDLE      # the source behind a handle from an earlier answer
 synapse mcp                # the MCP stdio adapter
 ```
 
-Records (notes and features people write on facts) are shown with the facts they cite, see [local.md](local.md#records). `find` also returns the facts of a feature whose title contains the text, and an equal title ranks like an exact name. `context` puts the facts of a feature first when every word of its title is in the task.
+Records (notes and features people write on facts) are shown with the facts they cite, see [records](knowledge.md). `find` also returns the facts of a feature whose title contains the text, and an equal title ranks like an exact name. `context` puts the facts of a feature first when every word of its title is in the task.
 
 Flags: `--path` (absolute path inside the checkout, also a folder or file in it; default the current directory), `--workspace` (when the path is registered in several), `--budget` (1 to 20000), `--snapshot` (the snapshot the answer must come from, at least 16 characters), `--depth` (1 to 12, `explore` and `impact` only; `explore` goes 12 deep by default, `impact` 1), `--data` (follow only the links that move data, `explore`, `impact` and `route`), `--json` (print the body as the service sent it). Without `--json` you get one line per item, indented by depth, then unresolved links, gaps, notes and one line for omissions.
 

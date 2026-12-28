@@ -3,6 +3,7 @@ pub mod assets;
 pub mod auth;
 pub mod budget;
 pub mod cli;
+pub mod exchange;
 pub mod graph;
 pub mod index;
 pub mod knowledge;

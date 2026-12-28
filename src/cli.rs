@@ -337,23 +337,90 @@ pub fn render_knowledge(body: &str) -> String {
     let mut out = String::new();
     for row in array(&value, "records") {
         let kind = text_of(row, "kind");
-        let text = if kind == "feature" {
-            text_of(row, "title")
-        } else {
-            text_of(row, "body")
-        };
         let state = if row.get("stale").is_some() {
             "stale"
         } else {
             "current"
         };
-        let one_line: String = text
-            .chars()
-            .map(|ch| if ch.is_control() { ' ' } else { ch })
-            .collect();
-        out += &format!("{}\t{kind}\t{state}\t{one_line}\n", text_of(row, "id"));
+        out += &format!(
+            "{}\t{kind}\t{state}\t{}\n",
+            text_of(row, "id"),
+            one_line(row)
+        );
     }
     out
+}
+
+/// What is waiting in the shared folder, with its whole text, and below it the text of this
+/// checkout where both have the record. Then the records that are not shared yet, one line each.
+pub fn render_review(body: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return format!("{body}\n");
+    };
+    let mut out = String::new();
+    for row in array(&value, "incoming") {
+        out += &format!(
+            "{}\t{}\t{}\n{}",
+            text_of(row, "state"),
+            text_of(row, "id"),
+            text_of(row, "kind"),
+            whole(row, "theirs")
+        );
+        let mine = array(&value, "records")
+            .iter()
+            .find(|mine| mine["id"] == row["id"]);
+        out += &mine.map_or(String::new(), |mine| whole(mine, "yours"));
+    }
+    for row in array(&value, "invalid") {
+        out += &format!(
+            "invalid\t{}\t{}\n",
+            text_of(row, "file"),
+            text_of(row, "reason")
+        );
+    }
+    for row in array(&value, "records") {
+        let shared = text_of(row, "shared");
+        if !matches!(shared.as_str(), "private" | "missing" | "changed") {
+            continue;
+        }
+        let blocked = row
+            .get("blocked")
+            .map(|reason| format!("\tblocked: {}", reason.as_str().unwrap_or_default()))
+            .unwrap_or_default();
+        out += &format!(
+            "{shared}\t{}\t{}\t{}{blocked}\n",
+            text_of(row, "id"),
+            text_of(row, "kind"),
+            one_line(row)
+        );
+    }
+    out
+}
+
+/// Everything a person needs to judge a record: its author, title, text and evidence, indented.
+fn whole(row: &Value, side: &str) -> String {
+    let mut out = format!("  {side}, by {}:\n", text_of(row, "by"));
+    let title = text_of(row, "title");
+    let body = text_of(row, "body");
+    for line in std::iter::once(title.as_str()).chain(body.lines()) {
+        if !line.is_empty() {
+            out += &format!("    {}\n", line.replace(char::is_control, " "));
+        }
+    }
+    for cite in array(row, "about") {
+        out += &format!("    about {}\n", evidence_line(cite));
+    }
+    out
+}
+
+/// The title of a feature or the text of a note, with control characters as spaces.
+fn one_line(row: &Value) -> String {
+    let text = if text_of(row, "kind") == "feature" {
+        text_of(row, "title")
+    } else {
+        text_of(row, "body")
+    };
+    text.replace(char::is_control, " ")
 }
 
 /// One evidence line: where it is, its key, its handle, and whether it changed or is missing.

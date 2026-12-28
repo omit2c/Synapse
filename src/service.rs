@@ -20,6 +20,7 @@ use tokio::time::timeout;
 
 use crate::assets;
 use crate::auth;
+use crate::exchange;
 use crate::graph;
 use crate::knowledge;
 use crate::memory;
@@ -265,6 +266,15 @@ async fn route(app: &AppState, parts: &Parts, body: Body, principal: &str) -> Re
     if parts.method == Method::POST && parts.uri.path() == "/api/knowledge/forget" {
         return knowledge_forget(app, body).await;
     }
+    if parts.method == Method::POST && parts.uri.path() == "/api/knowledge/export" {
+        return exchange_write(app, body, exchange::export).await;
+    }
+    if parts.method == Method::POST && parts.uri.path() == "/api/knowledge/import" {
+        return exchange_write(app, body, exchange::import).await;
+    }
+    if parts.method == Method::POST && parts.uri.path() == "/api/knowledge/keep" {
+        return exchange_write(app, body, exchange::keep).await;
+    }
     let Ok(Query(query)) = Query::<Params>::try_from_uri(&parts.uri) else {
         return reason(StatusCode::BAD_REQUEST, "invalid query string");
     };
@@ -466,6 +476,28 @@ async fn knowledge_forget(app: &AppState, body: Body) -> Response {
             request.workspace.as_deref(),
             |checkout| knowledge::forget(&app.registry, checkout, &request.id),
         )
+        .await,
+    )
+}
+
+/// A write over picked records of the shared folder: export, import or keep.
+async fn exchange_write(
+    app: &AppState,
+    body: Body,
+    write: fn(&Registry, &Checkout, &exchange::Batch) -> query::Reply,
+) -> Response {
+    // 1000 records with their revisions take twice the usual limit.
+    let Ok(bytes) = to_bytes(body, 4 * BODY_LIMIT).await else {
+        return reply(query::reason(400, "request body is too large"));
+    };
+    let batch = match exchange::Batch::parse(&bytes) {
+        Ok(batch) => batch,
+        Err(refusal) => return reply(refusal),
+    };
+    reply(
+        fresh_write(app, &batch.path, batch.workspace.as_deref(), |checkout| {
+            write(&app.registry, checkout, &batch)
+        })
         .await,
     )
 }

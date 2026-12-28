@@ -311,6 +311,13 @@ fn indexed(registry: &Registry, checkout: &str) -> rusqlite::Result<bool> {
 
 /// True when a path below a checkout root passes through a never-indexed directory.
 fn ignored(root: &Path, rel: &Path) -> bool {
+    if rel
+        .components()
+        .next()
+        .is_some_and(|part| index::is_share_dir(&part.as_os_str().to_string_lossy().to_lowercase()))
+    {
+        return true;
+    }
     let mut dir = root.to_path_buf();
     rel.components().any(|part| {
         dir.push(part);

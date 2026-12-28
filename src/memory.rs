@@ -457,7 +457,8 @@ fn render(gathered: &Gathered, count: usize) -> Value {
 
 /// A piece of evidence: a fact's key with its lines, or a plain range. `digest` is the file's.
 /// A key with no path names a fact only, for notes saved before any file was cited.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Cite {
     pub(crate) path: String,
     pub(crate) key: String,

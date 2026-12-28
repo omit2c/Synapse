@@ -321,11 +321,21 @@ fn excluded(entry: &DirEntry, nested: &[PathBuf]) -> bool {
     if name == ".git" {
         return true; // a file in linked worktrees and submodules
     }
+    if entry.depth() == 1 && is_share_dir(&name) {
+        return true;
+    }
     if entry.file_type().is_some_and(|kind| kind.is_dir()) {
         excluded_dir(path) || nested.iter().any(|root| root == path) || is_linked_worktree(path)
     } else {
         excluded_file(&name)
     }
+}
+
+/// The folder of shared records at the root of a checkout. It is not indexed, so exporting a record
+/// does not change the snapshot, and the watcher does not reindex when it changes. `name` is
+/// lowercase.
+pub(crate) fn is_share_dir(name: &str) -> bool {
+    name == ".synapse"
 }
 
 const ALWAYS_DIRS: [&str; 14] = [
