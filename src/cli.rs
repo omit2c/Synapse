@@ -140,8 +140,16 @@ pub fn render(body: &str) -> String {
     if let Some(hint) = value.get("hint").and_then(Value::as_str) {
         out += &format!("hint: {hint}\n");
     }
-    for (name, word) in [("files", "used in"), ("mentions", "named in")] {
+    for (name, word) in [
+        ("ends", "ends at"),
+        ("files", "used in"),
+        ("mentions", "named in"),
+    ] {
         for row in array(&value, name) {
+            if row.get("outside").is_some() {
+                out += &format!("{word} {} outside the index\n", text_of(row, "outside"));
+                continue;
+            }
             let lines: Vec<String> = array(row, "lines").iter().map(Value::to_string).collect();
             let more = match row.get("more") {
                 Some(more) => format!(" and {more} more"),
@@ -215,7 +223,7 @@ pub fn render(body: &str) -> String {
     }
     if let Some(omitted) = value.get("omitted") {
         let count = |name: &str| omitted.get(name).and_then(Value::as_u64).unwrap_or(0);
-        for name in ["files", "mentions"] {
+        for name in ["ends", "files", "mentions"] {
             if count(name) > 0 {
                 out += &format!("omitted: {} {name}\n", count(name));
             }

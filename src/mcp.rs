@@ -136,8 +136,8 @@ fn tools() -> Value {
     };
     json!([
         search("find", "Find facts whose name or path matches the text. Returns keys, locations and handles.", json!({})),
-        search("explore", "Follow the code graph forward from a fact and list what it reaches.", json!({"depth": depth.clone()})),
-        search("impact", "Who uses this? `files` lists every file that uses a fact directly, with the lines, and `hint` says whether a text search could find more. Set `depth` to 2 or more for indirect users.", json!({"depth": impact_depth})),
+        search("explore", "Follow the code graph forward from a fact. `ends` lists where the chain stops, such as database tables, and `items` the way there.", json!({"depth": depth.clone()})),
+        search("impact", "Who uses this? `files` lists every file that uses a fact directly, with the lines, and `hint` says whether a text search could find more. For indirect users set `depth` to 12: `ends` then lists where the chain stops, such as service bindings, apps and tests.", json!({"depth": impact_depth})),
         search("context", "Find the facts a task described in words touches, with their neighbours and tests.", json!({})),
         {
             "name": "expand",

@@ -296,10 +296,10 @@ export function App() {
     if (!current || traceKey === null || !view.trace) return;
     const controller = new AbortController();
     // Depth 8 is the shortest that reaches the SAP table in the shipping fixture; the guide's 3 stops above it.
-    const args = { path: root, workspace, q: view.trace, budget: 6000, depth: 8 };
+    const args = { path: root, workspace, q: view.trace, budget: 7500, depth: 8 };
     Promise.all([
       get<Answer>("explore", args, controller.signal),
-      // Its list of files comes first and is not shown here, so it gets room of its own.
+      // Its lists of ends and files come first and is not shown here, so it gets room of its own.
       get<Answer>("impact", { ...args, budget: 12000 }, controller.signal),
     ])
       .then(([explore, impact]) => {

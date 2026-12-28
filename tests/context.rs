@@ -332,6 +332,39 @@ fn impact_of_the_table_reaches_the_app_through_actions_and_services() {
 }
 
 #[test]
+fn a_deep_answer_starts_with_the_ends_of_the_chain() {
+    let fixture = Fixture::open("shipping", "ends");
+    let handles = handles();
+    let ends = |route: &str, key: &str, budget: &str| {
+        let asked = [("q", key), ("depth", "12"), ("budget", budget)];
+        let answer = ok(&fixture, &handles, route, &asked);
+        let ends = answer["ends"].as_array().unwrap().clone();
+        (answer, ends)
+    };
+    let kinds = |ends: &[Value]| -> Vec<String> {
+        ends.iter()
+            .filter_map(|end| Some(end["kind"].as_str()?.to_string()))
+            .collect()
+    };
+
+    // The budget is too small for the way there, and the binding is named though an app uses it.
+    let (answer, up) = ends("impact", "sap:ERP/DATA/ZSHIPMENT", "500");
+    assert_eq!(kinds(&up)[..2], ["app", "service-binding"], "{answer}");
+    assert!(answer["omitted"]["items"].as_u64() > Some(0), "{answer}");
+
+    let (answer, down) = ends("explore", "fiori:app/webapp", "20000");
+    assert!(kinds(&down).contains(&"table".to_string()), "{answer}");
+    let outside: Vec<&Value> = down.iter().filter_map(|end| end.get("outside")).collect();
+    let unresolved = answer["unresolved"].as_array().unwrap();
+    assert!(!outside.is_empty(), "{answer}");
+    assert!(unresolved.iter().all(|row| outside.contains(&&row["to"])));
+
+    // One step has no chain.
+    let asked = [("q", "sap:ERP/DATA/ZSHIPMENT")];
+    assert!(ok(&fixture, &handles, "impact", &asked)["ends"].is_null());
+}
+
+#[test]
 fn impact_of_a_class_goes_through_its_members() {
     let fixture = Fixture::open("shipping", "impact-class");
     let handles = handles();
