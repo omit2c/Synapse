@@ -63,6 +63,9 @@ enum Command {
         /// How many edges deep to follow, 1 to 12.
         #[arg(long)]
         depth: Option<u8>,
+        /// Follow only the links that move data, such as reads, writes and projections.
+        #[arg(long)]
+        data: bool,
         #[command(flatten)]
         shared: Shared,
     },
@@ -72,6 +75,9 @@ enum Command {
         /// How many edges deep to follow, 1 to 12. Defaults to 1, the direct users.
         #[arg(long)]
         depth: Option<u8>,
+        /// Follow only the links that move data, such as reads, writes and projections.
+        #[arg(long)]
+        data: bool,
         #[command(flatten)]
         shared: Shared,
     },
@@ -266,17 +272,19 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Explore {
             text,
             depth,
+            data,
             shared,
         } => {
-            let params = shared_params(&shared, with_depth(vec![("q", text)], depth))?;
+            let params = shared_params(&shared, walk_params(text, depth, data))?;
             ask(&state_dir, "/api/explore", &params, shared.json)
         }
         Command::Impact {
             text,
             depth,
+            data,
             shared,
         } => {
-            let params = shared_params(&shared, with_depth(vec![("q", text)], depth))?;
+            let params = shared_params(&shared, walk_params(text, depth, data))?;
             ask(&state_dir, "/api/impact", &params, shared.json)
         }
         Command::Context { text, shared } => {
@@ -423,12 +431,13 @@ fn share(registry: &Registry, task: &str, shared: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn with_depth(
-    mut params: Vec<(&'static str, String)>,
-    depth: Option<u8>,
-) -> Vec<(&'static str, String)> {
+fn walk_params(text: String, depth: Option<u8>, data: bool) -> Vec<(&'static str, String)> {
+    let mut params = vec![("q", text)];
     if let Some(depth) = depth {
         params.push(("depth", depth.to_string()));
+    }
+    if data {
+        params.push(("links", "data".to_string()));
     }
     params
 }

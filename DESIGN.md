@@ -84,7 +84,7 @@ Flat, with 1 px borders. Only overlays have a shadow and then no border: search 
 ## Components
 
 - **Station:** a card with an icon, a name and one line of facts. Dashed border: outside the view, or where the evidence stops. Ink border: on the lit way. Inverted: chosen.
-- **Line:** solid is confirmed, dashed is possible, heavier is more links. A ring marks where it leaves, an arrowhead what it uses. A line never runs behind a station it does not serve.
+- **Line:** solid is confirmed, dashed is possible, heavier is more links. A double track moves data, a single one is any other use. A ring marks where it leaves, an arrowhead what it uses. A line never runs behind a station it does not serve.
 - **List row:** the chosen one has a tinted ground and an ink border.
 
 ## Do's and Don'ts

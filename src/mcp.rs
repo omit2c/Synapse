@@ -13,7 +13,15 @@ use crate::cli;
 const SUPPORTED: [&str; 3] = ["2024-11-05", "2025-06-18", "2025-11-25"];
 const NEWEST: &str = "2025-11-25";
 
-const SEARCH: [&str; 6] = ["q", "path", "workspace", "budget", "snapshot", "depth"];
+const SEARCH: [&str; 7] = [
+    "q",
+    "path",
+    "workspace",
+    "budget",
+    "snapshot",
+    "depth",
+    "links",
+];
 const RESUME: [&str; 4] = ["task", "path", "workspace", "budget"];
 const SAVE: [&str; 10] = [
     "path",
@@ -119,6 +127,7 @@ fn tools() -> Value {
         json!({"type": "string", "description": "The snapshot the answer must come from."});
     let depth = json!({"type": "integer", "minimum": 1, "maximum": 12, "description": "How many edges deep to follow."});
     let impact_depth = json!({"type": "integer", "minimum": 1, "maximum": 12, "description": "How many edges deep to follow. Default 1: the direct users."});
+    let links = json!({"type": "string", "enum": ["data"], "description": "`data` follows only links that move data: reads, writes, projections, service exposure. Use it to ask where data comes from or ends up. Leave it out for all links."});
     let subject = json!({"type": "string", "description": "A fact key, name or handle. Also `file#name` and ABAP `class=>method`."});
     let list = |description: &str| json!({"type": "array", "items": {"type": "string"}, "description": description});
     let search = |name: &str, description: &str, extra: Value| {
@@ -136,8 +145,8 @@ fn tools() -> Value {
     };
     json!([
         search("find", "Find facts whose name or path matches the text. Returns keys, locations and handles.", json!({})),
-        search("explore", "Follow the code graph forward from a fact. `ends` lists where the chain stops, such as database tables, and `items` the way there.", json!({"depth": depth.clone()})),
-        search("impact", "Who uses this? `files` lists every file that uses a fact directly, with the lines, and `hint` says whether a text search could find more. For indirect users set `depth` to 12: `ends` then lists where the chain stops, such as service bindings, apps and tests.", json!({"depth": impact_depth})),
+        search("explore", "Follow the code graph forward from a fact. `ends` lists where the chain stops, such as database tables, and `items` the way there.", json!({"depth": depth.clone(), "links": links.clone()})),
+        search("impact", "Who uses this? `files` lists every file that uses a fact directly, with the lines, and `hint` says whether a text search could find more. For indirect users set `depth` to 12: `ends` then lists where the chain stops, such as service bindings, apps and tests.", json!({"depth": impact_depth, "links": links})),
         search("context", "Find the facts a task described in words touches, with their neighbours and tests.", json!({})),
         {
             "name": "expand",

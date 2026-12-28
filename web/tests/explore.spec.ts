@@ -176,6 +176,25 @@ test("search says which SAP system a result is from", async ({ page, svc }) => {
   await expect(results.filter({ hasText: "CRM · " }).first()).toBeVisible();
 });
 
+test("links that move data have their own line and can stand alone", async ({ page, svc }) => {
+  await signIn(page, svc);
+  const checkout = await register(page, svc, "shipping");
+  const table = "sap:ERP/DATA/ZSHIPMENT";
+  await openView(page, svc, { c: checkout, trace: table, at: table });
+  const usedBy = page.getByRole("listbox", { name: "Used by" }).getByRole("option");
+  await expect(page.locator("[data-moves]").first()).toBeAttached();
+  await expect(usedBy.filter({ hasText: "handled-by" }).first()).toBeVisible();
+
+  await page.getByRole("button", { name: "Data only" }).click();
+  await expect(page).toHaveURL(/links=data/);
+  await expect(usedBy.filter({ hasText: "handled-by" })).toHaveCount(0);
+  await expect(usedBy.filter({ hasText: "service-binding" }).first()).toBeVisible();
+
+  await page.goBack();
+  await expect(page).not.toHaveURL(/links=data/);
+  await expect(usedBy.filter({ hasText: "handled-by" }).first()).toBeVisible();
+});
+
 test("keyboard-only path moves the selection and opens a fact", async ({ page, svc }) => {
   await signIn(page, svc);
   const checkout = await register(page, svc, "shop");

@@ -35,7 +35,7 @@ export type Group = {
   unresolved: number;
 };
 
-export type Link = { from: number; to: number; count: number; possible?: boolean };
+export type Link = { from: number; to: number; count: number; possible?: boolean; data?: boolean };
 
 export type Item = { key: string; kind: string; at: string; handle: string };
 

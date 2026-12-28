@@ -42,12 +42,14 @@ pub(crate) fn links_into(
 }
 
 /// Every place that uses the subject or one of its members, also under the name another module
-/// exports it as. What the subject does with its own members is no use of it.
+/// exports it as. What the subject does with its own members is no use of it. `data` leaves only the
+/// uses that move data.
 pub(crate) fn direct(
     conn: &Connection,
     checkout: &str,
     subject: &Location,
     members: &[Location],
+    data: bool,
 ) -> rusqlite::Result<Places> {
     let mut keys: Vec<String> = [subject]
         .into_iter()
@@ -64,6 +66,9 @@ pub(crate) fn direct(
             }
             if link.edge.kind == "exports" && !keys.contains(&link.edge.source_key) {
                 keys.push(link.edge.source_key.clone());
+            }
+            if data && !graph::moves_data(&link.edge.kind, &link.edge.source_key) {
+                continue;
             }
             places
                 .entry(link.path)

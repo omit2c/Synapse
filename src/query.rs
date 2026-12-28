@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::budget::{self, Fitted};
-use crate::graph::{self, Link, Location, LOCATIONS};
+use crate::graph::{self, Edge, Link, Location, LOCATIONS};
 use crate::map;
 use crate::registry::{Checkout, Registry, ResolveError};
 use crate::uses;
@@ -49,6 +49,7 @@ pub struct Params {
     tokenizer: Option<String>,
     depth: Option<String>,
     within: Option<String>,
+    links: Option<String>,
 }
 
 /// An HTTP status and a JSON body. Errors are bodies with an `error` field.
@@ -197,6 +198,7 @@ enum Request {
         budget: u64,
         snapshot: Option<String>,
         depth: u32,
+        data: bool,
     },
     Expand {
         handle: String,
@@ -232,6 +234,15 @@ pub(crate) fn parse_budget(raw: Option<&str>, default: u64) -> Result<u64, Reply
     }
 }
 
+/// Whether only the links that move data are asked for.
+fn only_data(links: Option<&str>) -> Result<bool, Reply> {
+    match links {
+        None => Ok(false),
+        Some("data") => Ok(true),
+        Some(_) => Err(reason(400, "links must be data, or left out for all")),
+    }
+}
+
 impl Request {
     fn parse(route: &str, params: Params) -> Result<Request, Reply> {
         if route == "/api/expand" {
@@ -240,6 +251,7 @@ impl Request {
                 || params.snapshot.is_some()
                 || params.tokenizer.is_some()
                 || params.depth.is_some()
+                || params.links.is_some()
                 || params.q.is_some()
             {
                 return Err(reason(400, "expand takes handle and budget only"));
@@ -290,6 +302,10 @@ impl Request {
             (_, Some(_)) => return Err(reason(400, "depth applies to explore and impact")),
             _ => DEPTH_MAX,
         };
+        let data = only_data(params.links.as_deref())?;
+        if data && !matches!(kind, Kind::Explore | Kind::Impact) {
+            return Err(reason(400, "links applies to explore, impact and map"));
+        }
         if let Some(snapshot) = &params.snapshot {
             let valid = (16..=64).contains(&snapshot.len())
                 && snapshot.bytes().all(|byte| byte.is_ascii_hexdigit());
@@ -309,6 +325,7 @@ impl Request {
                 .snapshot
                 .map(|snapshot| snapshot.to_ascii_lowercase()),
             depth,
+            data,
         })
     }
 }
@@ -346,6 +363,7 @@ pub fn answer(registry: &Registry, handles: &Mutex<Handles>, principal: &str, ur
             budget,
             snapshot,
             depth,
+            data,
         } => search(
             registry,
             handles,
@@ -358,6 +376,7 @@ pub fn answer(registry: &Registry, handles: &Mutex<Handles>, principal: &str, ur
                 budget,
                 snapshot,
                 depth,
+                data,
             },
         ),
         Request::Expand { handle, budget } => expand(registry, handles, principal, &handle, budget),
@@ -374,10 +393,14 @@ fn map(registry: &Registry, handles: &Mutex<Handles>, principal: &str, params: P
         &params.depth,
     ];
     if others.iter().any(|other| other.is_some()) {
-        return reason(400, "map takes path, workspace and within only");
+        return reason(400, "map takes path, workspace, within and links only");
     }
     let Some(path) = params.path.filter(|path| Path::new(path).is_absolute()) else {
         return reason(400, "path must be an absolute path");
+    };
+    let data = match only_data(params.links.as_deref()) {
+        Ok(data) => data,
+        Err(reply) => return reply,
     };
     map::answer(
         registry,
@@ -386,6 +409,7 @@ fn map(registry: &Registry, handles: &Mutex<Handles>, principal: &str, params: P
         Path::new(&path),
         params.workspace.as_deref(),
         params.within.as_deref().unwrap_or(""),
+        data,
     )
 }
 
@@ -397,6 +421,8 @@ struct Search {
     budget: u64,
     snapshot: Option<String>,
     depth: u32,
+    /// Follow only the links that move data.
+    data: bool,
 }
 
 pub(crate) fn resolve_error(error: ResolveError) -> Reply {
@@ -538,20 +564,36 @@ fn gather(
                         Vec::new()
                     };
                     if dir == Dir::Backward {
-                        let places = uses::direct(&tx, &checkout.id, &subjects[0], &members)
-                            .map_err(internal)?;
-                        let search = uses::search(&tx, &checkout.id, &subjects[0], &places)
-                            .map_err(internal)?;
+                        let places =
+                            uses::direct(&tx, &checkout.id, &subjects[0], &members, search.data)
+                                .map_err(internal)?;
+                        // A name in a text does not tell what kind of link it would be.
+                        let search = if search.data {
+                            None
+                        } else {
+                            uses::search(&tx, &checkout.id, &subjects[0], &places)
+                                .map_err(internal)?
+                        };
                         uses = Some((places, search));
                     }
-                    let (nodes, limited, deeper) =
-                        walk(&tx, &checkout.id, subjects, members, dir, search.depth)
-                            .map_err(internal)?;
+                    let (nodes, limited, deeper) = walk(
+                        &tx,
+                        &checkout.id,
+                        subjects,
+                        members,
+                        (dir, search.data),
+                        search.depth,
+                    )
+                    .map_err(internal)?;
                     // One edge back is the direct users, so what lies behind them is not cut off.
                     let whole = dir == Dir::Backward && search.depth == 1;
                     if dir == Dir::Backward {
                         let mut text = hint.take().map_or(String::new(), |hint| hint + " ");
-                        text += "`files` is every direct use the index found, apart from any counted in `omitted`.";
+                        text += if search.data {
+                            "`files` is every direct use that moves data, apart from any counted in `omitted`."
+                        } else {
+                            "`files` is every direct use the index found, apart from any counted in `omitted`."
+                        };
                         if whole && deeper {
                             text += " For indirect uses set depth to 2 or more.";
                         }
@@ -639,12 +681,18 @@ fn gather(
     if search.depth > 1 && matches!(search.kind, Kind::Explore | Kind::Impact) {
         let mut ends = ends_of(&nodes);
         if !ends.is_empty() {
-            let said = if search.kind == Kind::Explore {
-                "`ends` is where the chain stops, over any kind of link: a table, a fact that uses nothing more, or a name `outside` the index."
+            let over = if search.data {
+                "links that move data"
             } else {
-                "`ends` is where the chain stops, over any kind of link: a service binding, an app, or what nothing else uses."
+                "any kind of link"
             };
-            hint = Some(hint.map_or(String::new(), |hint| hint + " ") + said);
+            let stops = if search.kind == Kind::Explore {
+                "a table, a fact that uses nothing more, or a name `outside` the index"
+            } else {
+                "a service binding, an app, or what nothing else uses"
+            };
+            let said = format!("`ends` is where the chain stops, over {over}: {stops}.");
+            hint = Some(hint.map_or(String::new(), |hint| hint + " ") + &said);
             // Both lists come before the details. Many ends, such as tests, leave room for the files.
             let rest = ends.split_off(ends.len().min(ENDS_FIRST));
             let places = |entry: &Entry| matches!(entry.part, Part::File | Part::Mention);
@@ -1254,14 +1302,24 @@ fn edges_of(
     conn: &Connection,
     checkout: &str,
     loc: &Location,
-    dir: Dir,
+    (dir, data): (Dir, bool),
     limited: &mut bool,
 ) -> rusqlite::Result<Vec<Link>> {
     let mut links = match dir {
         Dir::Forward => graph::links(conn, checkout, "source_key", &loc.key)?,
         Dir::Backward => uses::links_into(conn, checkout, &loc.key)?,
     };
-    links.retain(|link| link.edge.kind != "forwards" && !link.edge.target_key.starts_with("npm:"));
+    links.retain(|link| {
+        let Edge {
+            kind,
+            source_key,
+            target_key,
+            ..
+        } = &link.edge;
+        kind != "forwards"
+            && !target_key.starts_with("npm:")
+            && (!data || graph::moves_data(kind, source_key))
+    });
     let child = |link: &Link| match dir {
         Dir::Forward => link
             .targets
@@ -1349,7 +1407,7 @@ fn walk(
     checkout: &str,
     roots: Vec<Location>,
     members: Vec<Location>,
-    dir: Dir,
+    (dir, data): (Dir, bool),
     max_depth: u32,
 ) -> rusqlite::Result<(Vec<Node>, bool, bool)> {
     let mut limited = false;
@@ -1377,7 +1435,7 @@ fn walk(
                 (member, 0, None)
             }
         };
-        let links = edges_of(conn, checkout, &loc, dir, &mut limited)?;
+        let links = edges_of(conn, checkout, &loc, (dir, data), &mut limited)?;
         if let Some(index) = parent {
             nodes[index].end = depth > 0 && links.is_empty();
         }
@@ -1498,9 +1556,21 @@ fn context(
     let mut visited: HashSet<Ident> = seeds.iter().map(ident).collect();
     for index in 0..seeds.len() {
         let mut unresolved = Vec::new();
-        let forward = edges_of(conn, checkout, &seeds[index], Dir::Forward, &mut limited)?;
+        let forward = edges_of(
+            conn,
+            checkout,
+            &seeds[index],
+            (Dir::Forward, false),
+            &mut limited,
+        )?;
         let outgoing = children_of(conn, checkout, &forward, Dir::Forward, &mut unresolved)?;
-        let backward = edges_of(conn, checkout, &seeds[index], Dir::Backward, &mut limited)?;
+        let backward = edges_of(
+            conn,
+            checkout,
+            &seeds[index],
+            (Dir::Backward, false),
+            &mut limited,
+        )?;
         let incoming = children_of(conn, checkout, &backward, Dir::Backward, &mut Vec::new())?;
         nodes[index].unresolved = unresolved;
         let (tests, others): (Vec<Child>, Vec<Child>) = outgoing
