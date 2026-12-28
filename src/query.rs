@@ -581,19 +581,16 @@ fn gather(
                 Some(record) => fact_of_handle(&tx, &checkout.id, record).map_err(internal)?,
                 None => subject(&tx, &checkout.id, &search.text).map_err(internal)?,
             };
-            // The path the caller asked from chooses between facts of one name.
-            let named = subjects.len();
-            prefer_inside(&mut subjects, &within);
-            hint = match (subjects.len(), named - subjects.len()) {
-                (0, _) => Some(SUBJECT_NOTHING.to_string()),
-                (1, 0) => None,
-                (1, others) => Some(format!(
-                    "The path chose this fact. Others of this name outside it: {others}."
-                )),
+            let chosen = choose(&mut subjects, &within);
+            hint = match subjects.as_slice() {
+                [] => Some(SUBJECT_NOTHING.to_string()),
+                [only] if only.kind == "file" => Some(FILE_NOTHING.to_string()),
+                [_] => chosen,
                 _ => Some(SUBJECT_SEVERAL.to_string()),
             };
             match subjects.len() {
                 0 => (Vec::new(), false),
+                1 if subjects[0].kind == "file" => (plain(subjects), false),
                 1 => {
                     let members = if dir == Dir::Backward {
                         members_of(&tx, &checkout.id, &subjects[0].key).map_err(internal)?
@@ -797,6 +794,7 @@ const FIND_NOTHING: &str = "Nothing matches. find takes one name or a part of a 
 const CONTEXT_NOTHING: &str =
     "No fact has one of these words in its name. Search the files instead.";
 const SUBJECT_NOTHING: &str = "No fact has this name or key, so this says nothing about its links. Use find with a part of the name to get the key.";
+const FILE_NOTHING: &str = "The index found nothing in this file, so this says nothing about its links. Search the files for its name.";
 const SUBJECT_SEVERAL: &str = "Several facts fit and none was followed. Ask again with the key of one of them, or with a path to the folder it is in.";
 
 /// The folder or file asked from, relative to the checkout and with `/`. Empty at its root.
@@ -826,6 +824,34 @@ fn prefer_inside(facts: &mut Vec<Location>, within: &str) {
     if facts.iter().any(|loc| inside(&loc.path, within)) {
         facts.retain(|loc| inside(&loc.path, within));
     }
+}
+
+/// Chooses between facts of one name: by the path asked from, then a table or view over a behavior
+/// definition or its alias of that name, as `/DMO/AGENCY` names the table. Says what it left out.
+fn choose(facts: &mut Vec<Location>, within: &str) -> Option<String> {
+    let named = facts.len();
+    prefer_inside(facts, within);
+    let near = facts.len();
+    let keys: HashSet<String> = facts.iter().map(|loc| loc.key.clone()).collect();
+    facts.retain(|loc| {
+        loc.key.split_once("/BDEF/").is_none_or(|(system, _)| {
+            !keys.contains(&format!("{system}/DATA/{}", loc.name.to_ascii_uppercase()))
+        })
+    });
+    let mut said = Vec::new();
+    if near < named {
+        said.push(format!(
+            "The path chose this fact. Others of this name outside it: {}.",
+            named - near
+        ));
+    }
+    if facts.len() < near {
+        said.push(format!(
+            "This is the data object. Behavior definitions also use this name: {}. Use find to get their keys.",
+            near - facts.len()
+        ));
+    }
+    (!said.is_empty()).then(|| said.join(" "))
 }
 
 fn stale(current: &str) -> Reply {
@@ -1174,20 +1200,33 @@ fn drop_modules(locations: &mut Vec<Location>) {
 }
 
 /// The subject of explore or impact: a key, else the facts named `text`, after the export rule,
-/// else the facts whose key ends in `text`. A file has no links, so what it defines goes first.
+/// else the facts whose key ends in `text`. A file has no links, so what it defines stands
+/// for it, without the members of that.
 fn subject(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<Vec<Location>> {
     let by_key = facts_by_key(conn, checkout, text)?;
     if by_key.iter().any(|loc| loc.kind == "file") {
-        let mut ending = facts_by_ending(conn, checkout, text)?;
-        ending.retain(|loc| loc.path == text);
-        return Ok(if ending.is_empty() { by_key } else { ending });
+        let mut inside = rows(
+            conn,
+            &format!("{LOCATIONS} WHERE f.checkout_id = ?1 AND f.path = ?2 AND f.kind <> 'file' ORDER BY f.start_line, f.key"),
+            params![checkout, text],
+        )?;
+        let keys: HashSet<String> = inside.iter().map(|loc| loc.key.clone()).collect();
+        inside.retain(|loc| {
+            // An SQL view is a second name of the view next to it.
+            loc.kind != "sql-view"
+                && !loc
+                    .key
+                    .match_indices(['.', '#', '~'])
+                    .any(|(at, _)| keys.contains(&loc.key[..at]))
+        });
+        return Ok(if inside.is_empty() { by_key } else { inside });
     }
     if !by_key.is_empty() {
         return Ok(by_key);
     }
     let mut named = facts_by_name(conn, checkout, text, "")?;
-    if named.is_empty() {
-        // ABAP is written in either case.
+    // ABAP is written in either case, so there an exact match is no better than another.
+    if named.iter().all(|loc| loc.key.starts_with("sap:")) {
         named = facts_by_name(conn, checkout, text, "COLLATE NOCASE")?;
     }
     if named.is_empty() {
@@ -1551,9 +1590,12 @@ fn route(
         .flatten()
     {
         let mut found = subject(conn, checkout, text)?;
-        prefer_inside(&mut found, within);
+        choose(&mut found, within);
         match found.len() {
             0 => return Ok((Vec::new(), false, format!("`{text}`: {SUBJECT_NOTHING}"))),
+            1 if found[0].kind == "file" => {
+                return Ok((plain(found), false, format!("`{text}`: {FILE_NOTHING}")))
+            }
             1 => ends.extend(found),
             _ => {
                 let nodes = found.into_iter().map(|loc| Node {

@@ -35,7 +35,8 @@ Over HTTP the same questions are `GET /api/find`, `/api/explore`, `/api/impact`,
 - `route` shows the shortest way from one fact to another: `items` in order, each with the link that leads to it. If the first does not use the second, it looks the other way round. A way with fewer unclear links wins over a shorter one, and `hint` names the weakest link. Without a way `items` is empty and `hint` says so; it does not guess. A shared user or a shared dependency is no route.
 - `limited` means a cap stopped the walk: 50 edges per node or 500 nodes per query.
 - A subject is a key, a name or a handle. The end of a key works too, in the way source code writes it: `lib/auth.tsx#useUser`, `CheckoutForm#CheckoutForm`, or `zcl_order=>submit` in ABAP. Case does not count there.
-- When a name fits several facts, `path` chooses: a fact in that folder or file wins over those outside it. If several are left, the answer lists them as ambiguous items and nothing is walked. A module does not count when something in it has its name.
+- When a name fits several facts, `path` chooses: a fact in that folder or file wins over those outside it. If several are left, the answer lists them as ambiguous items and nothing is walked. A module does not count when something in it has its name. In ABAP a table or view wins over a behavior definition or alias of the same name, and `hint` says how many were left out.
+- The path of a file stands for what the file defines. If it defines several things, the answer lists them. If the index found nothing in it, `hint` says that instead of claiming that nothing uses it.
 - `hint` says what to do next when nothing matched, when several facts fit, or when the path chose between facts of one name.
 - `state` appears while the index is not `ready`. The answer may then be incomplete.
 

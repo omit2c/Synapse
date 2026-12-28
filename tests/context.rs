@@ -898,6 +898,60 @@ fn a_subject_is_found_the_way_people_write_it() {
 }
 
 #[test]
+fn a_file_stands_for_what_it_defines() {
+    let fixture = Fixture::open("shipping", "file-subject");
+    fixture.write("notes.md", "nothing here is read");
+    fixture.index();
+    let handles = handles();
+    // The key of an ABAP object does not have the path in it.
+    let view = "erp/#acme#r_shipment.ddls.asddls";
+    let answer = ok(&fixture, &handles, "impact", &[("q", view)]);
+    assert_eq!(keys(&answer)[0], "sap:ERP/DATA//ACME/R_SHIPMENT");
+    assert!(answer["items"][0].get("ambiguous").is_none(), "{answer}");
+    assert!(!answer["files"].as_array().unwrap().is_empty(), "{answer}");
+
+    // A file without facts claims no list of uses and no missing route.
+    for (route, more) in [
+        ("impact", None),
+        ("explore", None),
+        ("route", Some(("to", view))),
+    ] {
+        let mut asked = vec![("q", "notes.md")];
+        asked.extend(more);
+        let answer = ok(&fixture, &handles, route, &asked);
+        assert_eq!(keys(&answer), ["notes.md"], "{answer}");
+        assert!(answer.get("files").is_none(), "{answer}");
+        let hint = answer["hint"].as_str().unwrap();
+        assert!(hint.contains("found nothing in this file"), "{answer}");
+        assert!(!hint.contains("every direct use"), "{answer}");
+    }
+}
+
+#[test]
+fn a_data_object_wins_over_its_behavior_of_the_same_name() {
+    let fixture = Fixture::open("shipping", "data-over-behavior");
+    let handles = handles();
+    let from = |place: &str| fixture.root.join(place).to_str().unwrap().to_string();
+    let asked = |place: &str| {
+        let params = [("q", "/acme/r_shipment"), ("path", &from(place))];
+        ok(&fixture, &handles, "impact", &params)
+    };
+
+    let answer = asked("erp");
+    assert_eq!(keys(&answer)[0], "sap:ERP/DATA//ACME/R_SHIPMENT");
+    assert!(answer["items"][0].get("ambiguous").is_none(), "{answer}");
+    let hint = answer["hint"].as_str().unwrap();
+    assert!(hint.contains("also use this name: 1"), "{answer}");
+
+    // The path still chooses the behavior, and nothing chooses between two systems.
+    let answer = asked("erp/#acme#r_shipment.bdef.asbdef");
+    assert_eq!(keys(&answer)[0], "sap:ERP/BDEF//ACME/R_SHIPMENT");
+    let answer = asked(".");
+    assert_eq!(keys(&answer).len(), 2, "{answer}");
+    assert_eq!(answer["items"][0]["ambiguous"], true);
+}
+
+#[test]
 fn a_name_that_names_one_fact_is_the_subject() {
     let fixture = Fixture::open("shop", "name-subject");
     let handles = handles();
