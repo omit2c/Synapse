@@ -11,7 +11,7 @@ use tree_sitter_typescript::{LANGUAGE_TSX, LANGUAGE_TYPESCRIPT};
 use crate::graph::{hex, Analysis, Edge, Fact, Gap};
 use crate::index::Analyzer;
 
-const STAMP: &str = "typescript/1";
+const STAMP: &str = "typescript/2";
 const PACKAGE: &str = "package.json";
 
 /// Deepest syntax tree that is analyzed. The walk recurses, so this bounds its stack.
@@ -262,7 +262,7 @@ impl Analyzer for TypeScript {
         }
         let mut text = std::borrow::Cow::from(text);
         if tree.root_node().has_error() {
-            if let Some(masked) = mask_import_types(&text) {
+            if let Some(masked) = mask_unread(&text) {
                 if let Some(retry) = parser.parse(&masked, None) {
                     if !retry.root_node().has_error() {
                         tree = retry;
@@ -718,27 +718,75 @@ fn kids(node: Node<'_>) -> Vec<Node<'_>> {
     node.children(&mut node.walk()).collect()
 }
 
-/// The source with each `typeof import("x")` replaced by `any` at the same length, or None when
-/// there is none.
-// ponytail: tree-sitter-typescript 0.23.2 rejects this type as an argument of a call, as in
-// vitest's `importOriginal<typeof import("x")>()`. The import it names is lost. Upgrade path: drop
-// this once the grammar reads it.
-fn mask_import_types(src: &[u8]) -> Option<Vec<u8>> {
-    const START: &[u8] = b"typeof import(";
+/// The source with what the grammar rejects though it is valid replaced at the same length, or
+/// None when there is none of it. Used only when the result has no error left.
+// ponytail: tree-sitter-typescript 0.23.2 cannot read an import type as a type argument or before
+// `[]`, some type arguments before a template, and `&` or `<!--` in a JSX string. The types that
+// are masked give no link. Upgrade path: drop this once the grammar reads them.
+fn mask_unread(src: &[u8]) -> Option<Vec<u8>> {
     let mut out = src.to_vec();
     let mut at = 0;
-    while let Some(found) = out[at..].windows(START.len()).position(|w| w == START) {
-        let start = at + found;
-        let end = start + out[start..].iter().position(|byte| *byte == b')')? + 1;
-        for byte in &mut out[start..end] {
+    while at < src.len() {
+        let rest = &src[at..];
+        let (length, with) = if let Some(length) = import_type(rest) {
+            (length, "any")
+        } else if let Some(length) = type_arguments(rest) {
+            (length, "")
+        } else if rest.starts_with(b"<!--") {
+            (4, "")
+        } else if rest[0] == b'&' && rest.get(1).is_some_and(u8::is_ascii_alphanumeric) {
+            (1, "")
+        } else {
+            at += 1;
+            continue;
+        };
+        for byte in &mut out[at..at + length] {
             if *byte != b'\n' {
                 *byte = b' ';
             }
         }
-        out[start..start + 3].copy_from_slice(b"any");
-        at = end;
+        out[at..at + with.len()].copy_from_slice(with.as_bytes());
+        at += length;
     }
-    (at > 0).then_some(out)
+    (out != src).then_some(out)
+}
+
+/// The length of the type arguments that `src` starts with, when a template follows them. It looks
+/// at most 4096 bytes ahead, so a long file with many `<` stays fast.
+fn type_arguments(src: &[u8]) -> Option<usize> {
+    if src[0] != b'<' {
+        return None;
+    }
+    let mut depth = 0;
+    for (at, byte) in src.iter().enumerate().take(4096) {
+        match byte {
+            b'<' => depth += 1,
+            b'>' if src[at - 1] != b'=' => depth -= 1,
+            b'`' => return None,
+            _ => {}
+        }
+        if depth == 0 {
+            return (src.get(at + 1) == Some(&b'`')).then_some(at + 1);
+        }
+    }
+    None
+}
+
+/// The length of the import type that `src` starts with: `typeof import("x")` or `import("x").Type`,
+/// with the names after it. A lower case name after a bare `import("x")` is a call, such as `then`.
+fn import_type(src: &[u8]) -> Option<usize> {
+    let of_value = src.starts_with(b"typeof import(");
+    if !of_value && !src.starts_with(b"import(") {
+        return None;
+    }
+    let mut end = src.iter().position(|byte| *byte == b')')? + 1;
+    let names = end;
+    while src.get(end) == Some(&b'.') {
+        let word = |byte: &&u8| byte.is_ascii_alphanumeric() || **byte == b'_' || **byte == b'$';
+        end += 1 + src[end + 1..].iter().take_while(word).count();
+    }
+    let is_type = src.get(names + 1).is_some_and(u8::is_ascii_uppercase) && end > names;
+    (of_value || is_type).then_some(end)
 }
 
 /// Whether a tree is deeper than [`MAX_DEPTH`], found without recursion.
@@ -2379,6 +2427,25 @@ export class Panel {
             .analyze("m.ts", b"export function f() {\n  return (1;\n}\n")
             .unwrap_err();
         assert!(error.starts_with("syntax error at line 2"), "{error}");
+    }
+
+    #[test]
+    fn valid_code_the_grammar_rejects_is_still_read() {
+        for line in [
+            "const a = await load<typeof import(\"./x\")>();",
+            "let b: typeof import(\"./x\").b;\nconst c = load<typeof import(\"./x\")>();",
+            "type D = { d?: readonly import(\"./x\").Kind[] };",
+            "const e = await db.$queryRaw<{ id: number }[]>`SELECT ${1}`;",
+            "const f = <img src=\"https://example.com/?q=80&w=26&fit=crop\" />;",
+            "const g = <Raw html=\"<!--[if mso | IE]></td><![endif]-->\" />;",
+        ] {
+            let source = format!("{line}\nexport function after() {{\n  return 1;\n}}\n");
+            let analysis = TypeScript::default().analyze("m.tsx", source.as_bytes());
+            let analysis = analysis.unwrap_or_else(|error| panic!("{line}: {error}"));
+            let at = line.lines().count() + 1;
+            let after = format!("ts:m#after function {at}-{}", at + 2);
+            assert!(facts(&analysis).contains(&after), "{line}");
+        }
     }
 
     #[test]
