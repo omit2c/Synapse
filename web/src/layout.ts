@@ -33,6 +33,12 @@ export function shortName(key: string): string {
   return key.slice(cut >= 0 ? cut + 1 : key.lastIndexOf("/") + 1);
 }
 
+/** `ERP · ` for a fact of that SAP system, and nothing for a system without a name or other code. */
+export function systemLabel(key: string): string {
+  const system = /^sap:([^/]+)\//.exec(key)?.[1] ?? ".";
+  return system === "." ? "" : `${system} · `;
+}
+
 export function pathLabel(id: string, within: string): string {
   const prefix = within ? `${within}/` : "";
   return id.startsWith(prefix) ? id.slice(prefix.length) : id;

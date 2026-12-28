@@ -16,7 +16,7 @@ import {
   type Source,
   type Status,
 } from "./api";
-import { fileModel, fileOf, folderModel, parentOf, shortName, traceModel, type Model, type Trace } from "./layout";
+import { fileModel, fileOf, folderModel, parentOf, shortName, systemLabel, traceModel, type Model, type Trace } from "./layout";
 import { fileSections, folderSections, Outline, pickerSections, reachLines, traceSections, type Row, type Section } from "./Outline";
 import { DetailPanel, type Block, type Detail } from "./Source";
 import { Icon } from "./icons";
@@ -658,6 +658,7 @@ export function App() {
                     >
                       <span className="block font-medium">{shortName(hit.key)}</span>
                       <small>
+                        {systemLabel(hit.key)}
                         {hit.kind} · {hit.at}
                       </small>
                     </li>
