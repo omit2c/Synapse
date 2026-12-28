@@ -20,7 +20,9 @@ use tokio::time::timeout;
 
 use crate::assets;
 use crate::auth;
+use crate::exchange;
 use crate::graph;
+use crate::knowledge;
 use crate::memory;
 use crate::query::{self, Handles};
 use crate::registry::{Checkout, RegisterError, Registry, ResolveError};
@@ -255,6 +257,24 @@ async fn route(app: &AppState, parts: &Parts, body: Body, principal: &str) -> Re
     if parts.method == Method::POST && parts.uri.path() == "/api/save" {
         return save(app, principal, body).await;
     }
+    if parts.method == Method::GET && parts.uri.path() == "/api/knowledge" {
+        return knowledge_list(app, principal, &parts.uri).await;
+    }
+    if parts.method == Method::POST && parts.uri.path() == "/api/knowledge/save" {
+        return knowledge_save(app, principal, body).await;
+    }
+    if parts.method == Method::POST && parts.uri.path() == "/api/knowledge/forget" {
+        return knowledge_forget(app, body).await;
+    }
+    if parts.method == Method::POST && parts.uri.path() == "/api/knowledge/export" {
+        return exchange_write(app, body, exchange::export).await;
+    }
+    if parts.method == Method::POST && parts.uri.path() == "/api/knowledge/import" {
+        return exchange_write(app, body, exchange::import).await;
+    }
+    if parts.method == Method::POST && parts.uri.path() == "/api/knowledge/keep" {
+        return exchange_write(app, body, exchange::keep).await;
+    }
     let Ok(Query(query)) = Query::<Params>::try_from_uri(&parts.uri) else {
         return reason(StatusCode::BAD_REQUEST, "invalid query string");
     };
@@ -381,6 +401,28 @@ async fn fresh(
     Ok(checkout)
 }
 
+/// Runs a write on the checkout of `path` once it is fresh. A write that finds the index busy gets
+/// one more try, for a pass that another client or the watcher started in between.
+async fn fresh_write(
+    app: &AppState,
+    path: &str,
+    workspace: Option<&str>,
+    write: impl Fn(&Checkout) -> query::Reply,
+) -> query::Reply {
+    let mut saved = query::reason(503, "the index is not ready, try again");
+    for _ in 0..2 {
+        let checkout = match fresh(app, path, workspace).await {
+            Ok(checkout) => checkout,
+            Err(refusal) => return refusal,
+        };
+        saved = write(&checkout);
+        if saved.status != 503 {
+            break;
+        }
+    }
+    saved
+}
+
 async fn save(app: &AppState, principal: &str, body: Body) -> Response {
     let Ok(bytes) = to_bytes(body, BODY_LIMIT).await else {
         return reply(query::reason(400, "request body is too large"));
@@ -389,19 +431,92 @@ async fn save(app: &AppState, principal: &str, body: Body) -> Response {
         Ok(request) => request,
         Err(refusal) => return reply(refusal),
     };
-    let mut saved = query::reason(503, "the index is not ready, try again");
-    // A second try, for a pass that another client or the watcher started in between.
-    for _ in 0..2 {
-        let checkout = match fresh(app, &request.path, request.workspace.as_deref()).await {
-            Ok(checkout) => checkout,
-            Err(refusal) => return reply(refusal),
-        };
-        saved = memory::save(&app.registry, &app.handles, principal, &checkout, &request);
-        if saved.status != 503 {
-            break;
-        }
-    }
-    reply(saved)
+    reply(
+        fresh_write(
+            app,
+            &request.path,
+            request.workspace.as_deref(),
+            |checkout| memory::save(&app.registry, &app.handles, principal, checkout, &request),
+        )
+        .await,
+    )
+}
+
+async fn knowledge_save(app: &AppState, principal: &str, body: Body) -> Response {
+    let Ok(bytes) = to_bytes(body, BODY_LIMIT).await else {
+        return reply(query::reason(400, "request body is too large"));
+    };
+    let request = match knowledge::Save::parse(&bytes) {
+        Ok(request) => request,
+        Err(refusal) => return reply(refusal),
+    };
+    reply(
+        fresh_write(
+            app,
+            &request.path,
+            request.workspace.as_deref(),
+            |checkout| knowledge::save(&app.registry, &app.handles, principal, checkout, &request),
+        )
+        .await,
+    )
+}
+
+async fn knowledge_forget(app: &AppState, body: Body) -> Response {
+    let Ok(bytes) = to_bytes(body, BODY_LIMIT).await else {
+        return reply(query::reason(400, "request body is too large"));
+    };
+    let request = match knowledge::Forget::parse(&bytes) {
+        Ok(request) => request,
+        Err(refusal) => return reply(refusal),
+    };
+    reply(
+        fresh_write(
+            app,
+            &request.path,
+            request.workspace.as_deref(),
+            |checkout| knowledge::forget(&app.registry, checkout, &request.id),
+        )
+        .await,
+    )
+}
+
+/// A write over picked records of the shared folder: export, import or keep.
+async fn exchange_write(
+    app: &AppState,
+    body: Body,
+    write: fn(&Registry, &Checkout, &exchange::Batch) -> query::Reply,
+) -> Response {
+    // 1000 records with their revisions take twice the usual limit.
+    let Ok(bytes) = to_bytes(body, 4 * BODY_LIMIT).await else {
+        return reply(query::reason(400, "request body is too large"));
+    };
+    let batch = match exchange::Batch::parse(&bytes) {
+        Ok(batch) => batch,
+        Err(refusal) => return reply(refusal),
+    };
+    reply(
+        fresh_write(app, &batch.path, batch.workspace.as_deref(), |checkout| {
+            write(&app.registry, checkout, &batch)
+        })
+        .await,
+    )
+}
+
+async fn knowledge_list(app: &AppState, principal: &str, uri: &Uri) -> Response {
+    let listing = match knowledge::Listing::parse(uri) {
+        Ok(listing) => listing,
+        Err(refusal) => return reply(refusal),
+    };
+    let checkout = match fresh(app, &listing.path, listing.workspace.as_deref()).await {
+        Ok(checkout) => checkout,
+        Err(refusal) => return reply(refusal),
+    };
+    reply(knowledge::list(
+        &app.registry,
+        &app.handles,
+        principal,
+        &checkout,
+    ))
 }
 
 async fn resume(app: &AppState, principal: &str, uri: &Uri) -> Response {

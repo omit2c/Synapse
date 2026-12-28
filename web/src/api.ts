@@ -63,7 +63,7 @@ export type Unresolved = { from: number; via: string; to: string; seen: string }
 export type Gap = { from: number; at: string; reason: string };
 export type Note = { from: number; body: string; origin: string; stale?: boolean };
 
-/** `/api/explore`, `/api/impact` and `/api/find`. */
+/** `/api/explore`, `/api/impact`, `/api/route` and `/api/find`. */
 export type Answer = {
   snapshot: string;
   items: Node[];
@@ -73,9 +73,37 @@ export type Answer = {
   omitted: { items: number; unresolved?: number; gaps?: number; notes?: number };
   limited?: boolean;
   state?: string;
+  hint?: string;
 };
 
 export type Source = { snapshot: string; at: string; source: string; next?: string };
+
+/** One fact a record cites. `changed` and `missing` are said in words by the page. */
+export type About = { at?: string; key?: string; handle?: string; changed?: boolean; missing?: boolean };
+
+/** A record. `shared` is its state against its file; `state` is set on the records that wait for review. */
+export type KnowledgeRecord = {
+  id: string;
+  kind: "note" | "feature";
+  title?: string;
+  body: string;
+  by: string;
+  saved_at: number;
+  revision: string;
+  stale?: boolean;
+  about: About[];
+  shared?: string;
+  blocked?: string;
+  state?: "new" | "update" | "older" | "conflict";
+};
+
+/** `GET /api/knowledge`. `incoming` and `invalid` are left out when empty. */
+export type Knowledge = {
+  snapshot: string;
+  records: KnowledgeRecord[];
+  incoming?: KnowledgeRecord[];
+  invalid?: { file: string; reason: string }[];
+};
 
 export class ApiError extends Error {
   readonly status: number;
@@ -111,12 +139,16 @@ export async function get<T>(route: string, query: Query, signal?: AbortSignal):
   return (await response.json()) as T;
 }
 
-export async function register(root: string, workspace: string): Promise<Checkout> {
-  const response = await fetch("/api/checkouts", {
+export async function post<T>(route: string, body: unknown): Promise<T> {
+  const response = await fetch(`/api/${route}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ root, workspace }),
+    body: JSON.stringify(body),
   });
   if (!response.ok) throw await failure(response);
-  return (await response.json()) as Checkout;
+  return (await response.json()) as T;
+}
+
+export function register(root: string, workspace: string): Promise<Checkout> {
+  return post<Checkout>("checkouts", { root, workspace });
 }

@@ -1,10 +1,11 @@
-//! Questions asked of the index: find, explore, impact, context and expand.
+//! Questions asked of the index: find, explore, impact, context, route and expand.
 //!
 //! Every answer is one JSON body that fits its budget. The service, the CLI and the MCP adapter
 //! all send the same request and print the same body. The database lock is held while the
 //! answer is gathered, and released before it is packed or a file is read.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -20,6 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::budget::{self, Fitted};
 use crate::graph::{self, Edge, Link, Location, LOCATIONS};
+use crate::knowledge::{self, Shown};
 use crate::map;
 use crate::registry::{Checkout, Registry, ResolveError};
 use crate::uses;
@@ -29,6 +31,8 @@ const NODE_LIMIT: usize = 500;
 /// The most edges one node may follow. Reaching it sets `limited`.
 const EDGE_LIMIT: usize = 50;
 const DEPTH_MAX: u32 = 12;
+// ponytail: a route is searched for from one end, for at most this long each way, and then the answer says that the search is unfinished. Upgrade path: search from both ends.
+const ROUTE_TIME: Duration = Duration::from_secs(1);
 /// The most lines listed for one file. The rest is counted.
 const LINES_SHOWN: usize = 20;
 const BUDGET_MAX: u64 = 20_000;
@@ -50,6 +54,7 @@ pub struct Params {
     depth: Option<String>,
     within: Option<String>,
     links: Option<String>,
+    to: Option<String>,
 }
 
 /// An HTTP status and a JSON body. Errors are bodies with an `error` field.
@@ -187,6 +192,7 @@ enum Kind {
     Explore,
     Impact,
     Context,
+    Route,
 }
 
 enum Request {
@@ -199,6 +205,7 @@ enum Request {
         snapshot: Option<String>,
         depth: u32,
         data: bool,
+        to: Option<String>,
     },
     Expand {
         handle: String,
@@ -252,6 +259,7 @@ impl Request {
                 || params.tokenizer.is_some()
                 || params.depth.is_some()
                 || params.links.is_some()
+                || params.to.is_some()
                 || params.q.is_some()
             {
                 return Err(reason(400, "expand takes handle and budget only"));
@@ -273,6 +281,7 @@ impl Request {
             "/api/explore" => Kind::Explore,
             "/api/impact" => Kind::Impact,
             "/api/context" => Kind::Context,
+            "/api/route" => Kind::Route,
             _ => return Err(reason(404, "not found")),
         };
         if let Some(tokenizer) = &params.tokenizer {
@@ -303,8 +312,21 @@ impl Request {
             _ => DEPTH_MAX,
         };
         let data = only_data(params.links.as_deref())?;
-        if data && !matches!(kind, Kind::Explore | Kind::Impact) {
-            return Err(reason(400, "links applies to explore, impact and map"));
+        if data && !matches!(kind, Kind::Explore | Kind::Impact | Kind::Route) {
+            return Err(reason(
+                400,
+                "links applies to explore, impact, route and map",
+            ));
+        }
+        match (kind == Kind::Route, &params.to) {
+            (true, None) => return Err(reason(400, "to is required")),
+            (false, Some(_)) => return Err(reason(400, "to is a parameter of route only")),
+            (_, Some(to))
+                if to.is_empty() || to.chars().count() > QUERY_MAX || to.contains('\0') =>
+            {
+                return Err(reason(400, "to must be 1 to 256 characters"));
+            }
+            _ => {}
         }
         if let Some(snapshot) = &params.snapshot {
             let valid = (16..=64).contains(&snapshot.len())
@@ -326,6 +348,7 @@ impl Request {
                 .map(|snapshot| snapshot.to_ascii_lowercase()),
             depth,
             data,
+            to: params.to,
         })
     }
 }
@@ -334,7 +357,13 @@ impl Request {
 pub fn is_route(path: &str) -> bool {
     matches!(
         path,
-        "/api/find" | "/api/explore" | "/api/impact" | "/api/context" | "/api/expand" | "/api/map"
+        "/api/find"
+            | "/api/explore"
+            | "/api/impact"
+            | "/api/context"
+            | "/api/route"
+            | "/api/expand"
+            | "/api/map"
     )
 }
 
@@ -364,6 +393,7 @@ pub fn answer(registry: &Registry, handles: &Mutex<Handles>, principal: &str, ur
             snapshot,
             depth,
             data,
+            to,
         } => search(
             registry,
             handles,
@@ -377,6 +407,7 @@ pub fn answer(registry: &Registry, handles: &Mutex<Handles>, principal: &str, ur
                 snapshot,
                 depth,
                 data,
+                to,
             },
         ),
         Request::Expand { handle, budget } => expand(registry, handles, principal, &handle, budget),
@@ -391,6 +422,7 @@ fn map(registry: &Registry, handles: &Mutex<Handles>, principal: &str, params: P
         &params.snapshot,
         &params.tokenizer,
         &params.depth,
+        &params.to,
     ];
     if others.iter().any(|other| other.is_some()) {
         return reason(400, "map takes path, workspace, within and links only");
@@ -423,6 +455,8 @@ struct Search {
     depth: u32,
     /// Follow only the links that move data.
     data: bool,
+    /// Where a route ends.
+    to: Option<String>,
 }
 
 pub(crate) fn resolve_error(error: ResolveError) -> Reply {
@@ -532,32 +566,55 @@ fn gather(
             }
             (nodes, limited)
         }
+        Kind::Route => {
+            let (nodes, limited, said) =
+                route(&tx, &checkout.id, search, &within).map_err(internal)?;
+            hint = Some(said);
+            (nodes, limited)
+        }
         Kind::Explore | Kind::Impact => {
             let dir = if search.kind == Kind::Explore {
                 Dir::Forward
             } else {
                 Dir::Backward
             };
-            let mut subjects = match &subject_handle {
-                Some(record) => fact_of_handle(&tx, &checkout.id, record).map_err(internal)?,
-                None => subject(&tx, &checkout.id, &search.text).map_err(internal)?,
+            let (mut subjects, feature) = match &subject_handle {
+                Some(record) => (
+                    fact_of_handle(&tx, &checkout.id, record).map_err(internal)?,
+                    None,
+                ),
+                None => subjects_of(&tx, &checkout.id, &search.text).map_err(internal)?,
             };
-            // The path the caller asked from chooses between facts of one name.
-            let named = subjects.len();
-            if subjects.iter().any(|loc| inside(&loc.path, &within)) {
-                subjects.retain(|loc| inside(&loc.path, &within));
-            }
-            hint = match (subjects.len(), named - subjects.len()) {
-                (0, _) => Some(SUBJECT_NOTHING.to_string()),
-                (1, 0) => None,
-                (1, others) => Some(format!(
-                    "The path chose this fact. Others of this name outside it: {others}."
-                )),
-                _ => Some(SUBJECT_SEVERAL.to_string()),
+            let chosen = match feature {
+                Some(_) => None,
+                None => choose(&mut subjects, &within),
+            };
+            hint = match (&feature, subjects.as_slice()) {
+                (Some((title, gone)), _) => Some(feature_said(title, *gone, dir)),
+                (None, []) => Some(SUBJECT_NOTHING.to_string()),
+                (None, [only]) if only.kind == "file" => Some(FILE_NOTHING.to_string()),
+                (None, [_]) => chosen,
+                (None, _) => Some(SUBJECT_SEVERAL.to_string()),
+            };
+            // A feature's facts are listed for impact and walked together for explore.
+            let listed = match &feature {
+                Some(_) => dir == Dir::Backward,
+                None => subjects.len() > 1,
             };
             match subjects.len() {
                 0 => (Vec::new(), false),
-                1 => {
+                1 if subjects[0].kind == "file" => (plain(subjects), false),
+                _ if listed => (
+                    subjects
+                        .into_iter()
+                        .map(|loc| Node {
+                            ambiguous: true,
+                            ..Node::root(loc)
+                        })
+                        .collect(),
+                    false,
+                ),
+                _ => {
                     let members = if dir == Dir::Backward {
                         members_of(&tx, &checkout.id, &subjects[0].key).map_err(internal)?
                     } else {
@@ -601,16 +658,6 @@ fn gather(
                     }
                     (nodes, limited || (deeper && !whole))
                 }
-                _ => (
-                    subjects
-                        .into_iter()
-                        .map(|loc| Node {
-                            ambiguous: true,
-                            ..Node::root(loc)
-                        })
-                        .collect(),
-                    false,
-                ),
             }
         }
     };
@@ -639,8 +686,8 @@ fn gather(
                 entries.push(Entry::gap(index, &node.loc.path, start, end, &reason));
             }
         }
-        for note in graph::annotations_in(&tx, &checkout.id, &node.loc.key).map_err(internal)? {
-            entries.push(Entry::note(index, &note.body, &note.origin, note.stale));
+        for note in knowledge::shown_in(&tx, &checkout.id, &node.loc.key).map_err(internal)? {
+            entries.push(Entry::note(index, &note));
         }
     }
     drop(handles_guard);
@@ -722,13 +769,7 @@ fn ends_of(nodes: &[Node]) -> Vec<Entry> {
         .iter()
         .filter(|node| node.end || (node.depth > 0 && border(node)))
         .collect();
-    found.sort_by_key(|node| {
-        (
-            is_test(&node.loc),
-            !border(node),
-            std::cmp::Reverse(node.depth),
-        )
-    });
+    found.sort_by_key(|node| (is_test(&node.loc), !border(node), Reverse(node.depth)));
     let mut files: Vec<(&Location, BTreeSet<u32>)> = Vec::new();
     for Node { loc, .. } in found {
         match files
@@ -766,6 +807,7 @@ const FIND_NOTHING: &str = "Nothing matches. find takes one name or a part of a 
 const CONTEXT_NOTHING: &str =
     "No fact has one of these words in its name. Search the files instead.";
 const SUBJECT_NOTHING: &str = "No fact has this name or key, so this says nothing about its links. Use find with a part of the name to get the key.";
+const FILE_NOTHING: &str = "The index found nothing in this file, so this says nothing about its links. Search the files for its name.";
 const SUBJECT_SEVERAL: &str = "Several facts fit and none was followed. Ask again with the key of one of them, or with a path to the folder it is in.";
 
 /// The folder or file asked from, relative to the checkout and with `/`. Empty at its root.
@@ -788,6 +830,41 @@ fn inside(path: &str, within: &str) -> bool {
         || path
             .strip_prefix(within)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The path asked from chooses between facts of one name.
+fn prefer_inside(facts: &mut Vec<Location>, within: &str) {
+    if facts.iter().any(|loc| inside(&loc.path, within)) {
+        facts.retain(|loc| inside(&loc.path, within));
+    }
+}
+
+/// Chooses between facts of one name: by the path asked from, then a table or view over a behavior
+/// definition or its alias of that name, as `/DMO/AGENCY` names the table. Says what it left out.
+fn choose(facts: &mut Vec<Location>, within: &str) -> Option<String> {
+    let named = facts.len();
+    prefer_inside(facts, within);
+    let near = facts.len();
+    let keys: HashSet<String> = facts.iter().map(|loc| loc.key.clone()).collect();
+    facts.retain(|loc| {
+        loc.key.split_once("/BDEF/").is_none_or(|(system, _)| {
+            !keys.contains(&format!("{system}/DATA/{}", loc.name.to_ascii_uppercase()))
+        })
+    });
+    let mut said = Vec::new();
+    if near < named {
+        said.push(format!(
+            "The path chose this fact. Others of this name outside it: {}.",
+            named - near
+        ));
+    }
+    if facts.len() < near {
+        said.push(format!(
+            "This is the data object. Behavior definitions also use this name: {}. Use find to get their keys.",
+            near - facts.len()
+        ));
+    }
+    (!said.is_empty()).then(|| said.join(" "))
 }
 
 fn stale(current: &str) -> Reply {
@@ -915,9 +992,15 @@ impl Entry {
         }
     }
 
-    fn note(from: usize, body: &str, origin: &str, stale: bool) -> Entry {
-        let mut value = json!({"from": from, "body": body, "origin": origin});
-        if stale {
+    fn note(from: usize, note: &Shown) -> Entry {
+        let mut value = json!({"from": from, "origin": note.origin});
+        if note.kind == "feature" {
+            value["feature"] = json!(note.title);
+        }
+        if !note.body.is_empty() {
+            value["body"] = json!(note.body);
+        }
+        if note.stale {
             value["stale"] = json!(true);
         }
         Entry {
@@ -1136,20 +1219,33 @@ fn drop_modules(locations: &mut Vec<Location>) {
 }
 
 /// The subject of explore or impact: a key, else the facts named `text`, after the export rule,
-/// else the facts whose key ends in `text`. A file has no links, so what it defines goes first.
+/// else the facts whose key ends in `text`. A file has no links, so what it defines stands
+/// for it, without the members of that.
 fn subject(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<Vec<Location>> {
     let by_key = facts_by_key(conn, checkout, text)?;
     if by_key.iter().any(|loc| loc.kind == "file") {
-        let mut ending = facts_by_ending(conn, checkout, text)?;
-        ending.retain(|loc| loc.path == text);
-        return Ok(if ending.is_empty() { by_key } else { ending });
+        let mut inside = rows(
+            conn,
+            &format!("{LOCATIONS} WHERE f.checkout_id = ?1 AND f.path = ?2 AND f.kind <> 'file' ORDER BY f.start_line, f.key"),
+            params![checkout, text],
+        )?;
+        let keys: HashSet<String> = inside.iter().map(|loc| loc.key.clone()).collect();
+        inside.retain(|loc| {
+            // An SQL view is a second name of the view next to it.
+            loc.kind != "sql-view"
+                && !loc
+                    .key
+                    .match_indices(['.', '#', '~'])
+                    .any(|(at, _)| keys.contains(&loc.key[..at]))
+        });
+        return Ok(if inside.is_empty() { by_key } else { inside });
     }
     if !by_key.is_empty() {
         return Ok(by_key);
     }
     let mut named = facts_by_name(conn, checkout, text, "")?;
-    if named.is_empty() {
-        // ABAP is written in either case.
+    // ABAP is written in either case, so there an exact match is no better than another.
+    if named.iter().all(|loc| loc.key.starts_with("sap:")) {
         named = facts_by_name(conn, checkout, text, "COLLATE NOCASE")?;
     }
     if named.is_empty() {
@@ -1158,6 +1254,48 @@ fn subject(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<Ve
     drop_modules(&mut named);
     let matched: HashSet<String> = named.iter().map(|loc| loc.key.clone()).collect();
     drop_exports(conn, checkout, named, &matched)
+}
+
+/// What explore and impact start from: the facts, and for a feature its title and its gone keys.
+type Subjects = (Vec<Location>, Option<(String, usize)>);
+
+/// The subjects of explore or impact, and for a feature its title with how many of its keys are
+/// gone. `feature:` names a feature. A bare title is one only when no fact fits the text.
+fn subjects_of(conn: &Connection, checkout: &str, text: &str) -> rusqlite::Result<Subjects> {
+    if let Some(title) = feature_title(text) {
+        return Ok(match knowledge::feature_facts(conn, checkout, title)? {
+            Some((facts, gone)) => (facts, Some((title.to_string(), gone))),
+            None => (Vec::new(), None),
+        });
+    }
+    let found = subject(conn, checkout, text)?;
+    if !found.is_empty() {
+        return Ok((found, None));
+    }
+    Ok(match knowledge::feature_facts(conn, checkout, text)? {
+        Some((facts, gone)) => (facts, Some((text.to_string(), gone))),
+        None => (found, None),
+    })
+}
+
+/// The title after `feature:`, which may be in any case.
+fn feature_title(text: &str) -> Option<&str> {
+    let head = text.get(..8)?;
+    head.eq_ignore_ascii_case("feature:")
+        .then(|| text[8..].trim())
+}
+
+fn feature_said(title: &str, gone: usize, dir: Dir) -> String {
+    let mut said = match dir {
+        Dir::Forward => format!("`{title}` is a feature, so the walk starts from each of its facts."),
+        Dir::Backward => format!(
+            "`{title}` is a feature, so no fact is walked. Ask again with the key of one of its facts."
+        ),
+    };
+    if gone > 0 {
+        said += &format!(" {gone} of its facts are gone from the index.");
+    }
+    said
 }
 
 /// Facts whose key ends in `text`, written the way source code and people write it: `=>`, `->`
@@ -1266,6 +1404,19 @@ fn find(
         &sql,
         params![checkout, text, length, graph::phrase(text)],
     )?;
+    // Facts of a feature whose title contains the text are candidates too.
+    let titled = knowledge::titled_keys(conn, checkout, text)?;
+    let exact: HashSet<String> = titled
+        .iter()
+        .filter(|(_, exact)| *exact)
+        .map(|(key, _)| key.clone())
+        .collect();
+    let mut known: HashSet<String> = found.iter().map(|loc| loc.key.clone()).collect();
+    for (key, _) in &titled {
+        if known.insert(key.clone()) {
+            found.extend(facts_by_key(conn, checkout, key)?);
+        }
+    }
     let lowered = text.to_ascii_lowercase();
     let rank = |loc: &Location| -> u8 {
         let name = loc.name.to_ascii_lowercase();
@@ -1273,7 +1424,7 @@ fn find(
             0
         } else if loc.name == text {
             1
-        } else if name == lowered {
+        } else if name == lowered || exact.contains(&loc.key) {
             2
         } else if name.starts_with(&lowered) {
             3
@@ -1297,13 +1448,12 @@ fn find(
     Ok((found.into_iter().take(NODE_LIMIT).collect(), limited))
 }
 
-/// Edges followed from (forward) or into (backward) the fact `loc`, in order, at most `EDGE_LIMIT`.
-fn edges_of(
+/// Edges followed from (forward) or into (backward) the fact `loc`, in order.
+fn links_of(
     conn: &Connection,
     checkout: &str,
     loc: &Location,
     (dir, data): (Dir, bool),
-    limited: &mut bool,
 ) -> rusqlite::Result<Vec<Link>> {
     let mut links = match dir {
         Dir::Forward => graph::links(conn, checkout, "source_key", &loc.key)?,
@@ -1336,6 +1486,18 @@ fn edges_of(
             child(link),
         )
     });
+    Ok(links)
+}
+
+/// The first links of a fact, up to [`EDGE_LIMIT`].
+fn edges_of(
+    conn: &Connection,
+    checkout: &str,
+    loc: &Location,
+    way: (Dir, bool),
+    limited: &mut bool,
+) -> rusqlite::Result<Vec<Link>> {
+    let mut links = links_of(conn, checkout, loc, way)?;
     if links.len() > EDGE_LIMIT {
         *limited = true;
         links.truncate(EDGE_LIMIT);
@@ -1488,6 +1650,153 @@ fn walk(
     Ok((nodes, limited, deeper))
 }
 
+/// The route between the two facts of the search, whether a limit cut it short, and what to say about
+/// it. The first is asked to use the second, and if it does not, the other way round.
+fn route(
+    conn: &Connection,
+    checkout: &str,
+    search: &Search,
+    within: &str,
+) -> rusqlite::Result<(Vec<Node>, bool, String)> {
+    let mut ends = Vec::new();
+    for text in [Some(&search.text), search.to.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        let mut found = subject(conn, checkout, text)?;
+        choose(&mut found, within);
+        match found.len() {
+            0 => return Ok((Vec::new(), false, format!("`{text}`: {SUBJECT_NOTHING}"))),
+            1 if found[0].kind == "file" => {
+                return Ok((plain(found), false, format!("`{text}`: {FILE_NOTHING}")))
+            }
+            1 => ends.extend(found),
+            _ => {
+                let nodes = found.into_iter().map(|loc| Node {
+                    ambiguous: true,
+                    ..Node::root(loc)
+                });
+                return Ok((
+                    nodes.collect(),
+                    false,
+                    format!("`{text}`: {SUBJECT_SEVERAL}"),
+                ));
+            }
+        }
+    }
+    let mut limited = false;
+    for (user, used) in [(0, 1), (1, 0)] {
+        let found = steps(
+            conn,
+            checkout,
+            &ends[user],
+            &ends[used],
+            search.data,
+            &mut limited,
+        )?;
+        let Some(nodes) = found else { continue };
+        let (user, used) = (&ends[user].name, &ends[used].name);
+        let unclear: Vec<String> = (1..nodes.len())
+            .filter(|at| nodes[*at].ambiguous)
+            .map(|at| format!("{} to {}", nodes[at - 1].loc.name, nodes[at].loc.name))
+            .collect();
+        let over = match nodes.len() {
+            1 => String::new(),
+            2 => "directly".to_string(),
+            count => format!("over {} links", count - 1),
+        };
+        let said = match unclear.as_slice() {
+            _ if nodes.len() == 1 => {
+                format!("`{user}` and `{used}` are one, or one is a part of the other.")
+            }
+            [] => format!("`{user}` uses `{used}` {over}. Each link is confirmed."),
+            unclear => format!(
+                "`{user}` possibly uses `{used}` {over}. Weakest, because the name there fits several facts: {}.",
+                unclear.join(", ")
+            ),
+        };
+        // A route that was found is whole, whatever else was left out.
+        return Ok((nodes, false, said));
+    }
+    let mut said = format!(
+        "No route between `{}` and `{}`. Over the links of the index neither uses the other.",
+        ends[0].name, ends[1].name
+    );
+    if limited {
+        said += " The search reached a limit, so there may be one.";
+    }
+    Ok((Vec::new(), limited, said))
+}
+
+/// The way from `user` to `used` or one of its members, along the links. A way with fewer unclear
+/// links wins over a shorter one. A way that starts at a member of `user` comes after one that starts
+/// at `user` itself.
+fn steps(
+    conn: &Connection,
+    checkout: &str,
+    user: &Location,
+    used: &Location,
+    data: bool,
+    limited: &mut bool,
+) -> rusqlite::Result<Option<Vec<Node>>> {
+    let whole = |loc: &Location| -> rusqlite::Result<Vec<Location>> {
+        let mut parts = vec![loc.clone()];
+        parts.extend(members_of(conn, checkout, &loc.key)?);
+        Ok(parts)
+    };
+    let goals: HashSet<Ident> = whole(used)?.iter().map(ident).collect();
+    // `from` points into this list until the way is known.
+    let mut reached: Vec<Node> = whole(user)?.into_iter().map(Node::root).collect();
+    let mut queue: BinaryHeap<_> = (0..reached.len())
+        .map(|at| Reverse((0, at > 0, 0, at)))
+        .collect();
+    let mut visited = HashSet::new();
+    let started = Instant::now();
+    while let Some(Reverse((unclear, part, length, at))) = queue.pop() {
+        let loc = reached[at].loc.clone();
+        if goals.contains(&ident(&loc)) {
+            let mut way = Vec::new();
+            let mut next = Some(at);
+            while let Some(at) = next {
+                next = reached[at].from;
+                way.push(reached[at].clone());
+            }
+            way.reverse();
+            for (at, node) in way.iter_mut().enumerate() {
+                node.from = at.checked_sub(1);
+            }
+            return Ok(Some(way));
+        }
+        if !visited.insert(ident(&loc)) {
+            continue;
+        }
+        if started.elapsed() > ROUTE_TIME {
+            *limited = true;
+            break;
+        }
+        let links = links_of(conn, checkout, &loc, (Dir::Forward, data))?;
+        for child in children_of(conn, checkout, &links, Dir::Forward, &mut Vec::new())? {
+            if visited.contains(&ident(&child.loc)) {
+                continue;
+            }
+            queue.push(Reverse((
+                unclear + u32::from(child.ambiguous),
+                part,
+                length + 1,
+                reached.len(),
+            )));
+            reached.push(Node {
+                via: Some(child.via),
+                from: Some(at),
+                seen: Some(child.seen),
+                ambiguous: child.ambiguous,
+                ..Node::root(child.loc)
+            });
+        }
+    }
+    Ok(None)
+}
+
 // ponytail: tests are told by their path, so `latest.ts` counts as one and is only listed later. Upgrade path: a fact property set by the analyzers.
 fn is_test(loc: &Location) -> bool {
     let path = loc.path.to_ascii_lowercase();
@@ -1544,11 +1853,20 @@ fn context(
             !spelled.contains(&name),
             is_test(loc),
             !inside(&loc.path, within),
-            std::cmp::Reverse(count),
+            Reverse(count),
             name.len(),
             ident(loc),
         )
     });
+    // The facts of a feature whose title words are all in the task come first.
+    let mut titled = Vec::new();
+    for key in knowledge::keys_of_titles_in(conn, checkout, &words)? {
+        titled.extend(facts_by_key(conn, checkout, &key)?);
+    }
+    let titled_idents: HashSet<Ident> = titled.iter().map(ident).collect();
+    seeds.retain(|loc| !titled_idents.contains(&ident(loc)));
+    titled.append(&mut seeds);
+    let mut seeds = titled;
     seeds.truncate(5);
 
     let mut limited = false;

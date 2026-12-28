@@ -8,14 +8,17 @@ Ask the index a question from HTTP, the command line or an agent. Every transpor
 synapse find TEXT          # facts whose name or path matches
 synapse explore TEXT       # what a fact reaches, following edges forward
 synapse impact TEXT        # every file that uses a fact, and with --depth what reaches it
+synapse route FROM TO      # the shortest way between two facts, and its weakest link
 synapse context TEXT       # the facts a task described in words touches
 synapse expand HANDLE      # the source behind a handle from an earlier answer
 synapse mcp                # the MCP stdio adapter
 ```
 
-Flags: `--path` (absolute path inside the checkout, also a folder or file in it; default the current directory), `--workspace` (when the path is registered in several), `--budget` (1 to 20000), `--snapshot` (the snapshot the answer must come from, at least 16 characters), `--depth` (1 to 12, `explore` and `impact` only; `explore` goes 12 deep by default, `impact` 1), `--data` (follow only the links that move data, `explore` and `impact` only), `--json` (print the body as the service sent it). Without `--json` you get one line per item, indented by depth, then unresolved links, gaps, notes and one line for omissions.
+Records (notes and features people write on facts) are shown with the facts they cite, see [records](knowledge.md). `find` also returns the facts of a feature whose title contains the text, and an equal title ranks like an exact name. `context` puts the facts of a feature first when every word of its title is in the task.
 
-Over HTTP the same questions are `GET /api/find`, `/api/explore`, `/api/impact`, `/api/context` and `/api/expand`, with the same parameters as query strings, authenticated as described in [API access](local.md#api-access).
+Flags: `--path` (absolute path inside the checkout, also a folder or file in it; default the current directory), `--workspace` (when the path is registered in several), `--budget` (1 to 20000), `--snapshot` (the snapshot the answer must come from, at least 16 characters), `--depth` (1 to 12, `explore` and `impact` only; `explore` goes 12 deep by default, `impact` 1), `--data` (follow only the links that move data, `explore`, `impact` and `route`), `--json` (print the body as the service sent it). Without `--json` you get one line per item, indented by depth, then unresolved links, gaps, notes and one line for omissions.
+
+Over HTTP the same questions are `GET /api/find`, `/api/explore`, `/api/impact`, `/api/context`, `/api/route` (`q` and `to`) and `/api/expand`, with the same parameters as query strings, authenticated as described in [API access](local.md#api-access).
 
 ## The answer
 
@@ -25,16 +28,19 @@ Over HTTP the same questions are `GET /api/find`, `/api/explore`, `/api/impact`,
 ```
 
 - `from` is the index in `items` of the entry an item hangs on. `via` and `seen` name the edge and where it is written.
-- `unresolved` lists edges with no target, each once per item, where it is first seen; `gaps` lists places in an item's own lines the analyzer could not resolve, each once per answer; `notes` are the notes on an item, marked `stale` once its lines change.
+- `unresolved` lists edges with no target, each once per item, where it is first seen; `gaps` lists places in an item's own lines the analyzer could not resolve, each once per answer; `notes` are the records that cite an item, marked `stale` once a file they cite changes or is gone. A feature's record has `feature` with its title, and `body` is left out when it is empty.
 - `ambiguous` means the edge had several targets. Each is listed and none is followed further.
 - `impact` answers who uses the fact directly, before anything else. `files` lists each file with the lines, also where the fact is used under the name another module exports it as. It stands before the details, so a small budget cuts those first. `mentions` lists other files that have the name in their text, where no link was found: a comment, a document, or code the analyzers do not follow. Files that define or use another fact of the same name are left out. The search takes at most two seconds. `hint` names a file it could not read or did not reach. It does not run for names no code would repeat, such as a module's.
 - With a depth of 2 or more the `items` of `impact` go on to what reaches the fact through its users. `files` stays the direct uses.
 - With a depth of 2 or more `explore` and `impact` list `ends` before anything else but the subject: where the chain stops, by file, with the kind and the lines. Service bindings, tables and apps come first and are listed even when the chain goes on, then what nothing leads beyond, tests last. In `explore` a name that is not in the index follows as `outside`. Only the first 20 stand before `files`, so many ends do not push those out. The chain follows every kind of link, so an end is not always reached through data. `links=data` changes that.
 - `links=data`, or `--data`, follows only links that move data: reads, writes, projections, service exposure and binding, and every step out of a Fiori app. Calls, behavior code and associations are left out. `files` and `ends` then hold only what is reached that way, and no text search runs. It answers which services a table ends up in, and which tables a service reads.
+- `route` shows the shortest way from one fact to another: `items` in order, each with the link that leads to it. If the first does not use the second, it looks the other way round. A way with fewer unclear links wins over a shorter one, and `hint` names the weakest link. Without a way `items` is empty and `hint` says so; it does not guess. A shared user or a shared dependency is no route.
 - `limited` means a cap stopped the walk: 50 edges per node or 500 nodes per query.
 - A subject is a key, a name or a handle. The end of a key works too, in the way source code writes it: `lib/auth.tsx#useUser`, `CheckoutForm#CheckoutForm`, or `zcl_order=>submit` in ABAP. Case does not count there.
-- When a name fits several facts, `path` chooses: a fact in that folder or file wins over those outside it. If several are left, the answer lists them as ambiguous items and nothing is walked. A module does not count when something in it has its name.
+- When a name fits several facts, `path` chooses: a fact in that folder or file wins over those outside it. If several are left, the answer lists them as ambiguous items and nothing is walked. A module does not count when something in it has its name. In ABAP a table or view wins over a behavior definition or alias of the same name, and `hint` says how many were left out.
+- The path of a file stands for what the file defines. If it defines several things, the answer lists them. If the index found nothing in it, `hint` says that instead of claiming that nothing uses it.
 - `hint` says what to do next when nothing matched, when several facts fit, or when the path chose between facts of one name.
+- `feature:TITLE` as the subject of `explore` or `impact` names a feature, in any case. A bare title is a feature only when no fact fits the text. `explore` walks from each fact of the feature and `hint` says how many of them are gone from the index. `impact` lists those facts as ambiguous and walks nothing, so `hint` asks for one of their keys.
 - `state` appears while the index is not `ready`. The answer may then be incomplete.
 
 Errors are `{"error": "…"}`. 404 not registered, 409 with `workspaces` for an ambiguous path, 409 `stale snapshot` with the current `snapshot`, 410 unknown or expired handle, 422 `budget too small` with `needed`, 400 for a bad parameter. Parameters are checked strictly: an unknown name is a 400.

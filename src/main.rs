@@ -81,6 +81,16 @@ enum Command {
         #[command(flatten)]
         shared: Shared,
     },
+    /// Show the shortest way from one fact to another over the links, and its weakest link.
+    Route {
+        from: String,
+        to: String,
+        /// Follow only the links that move data, such as reads, writes and projections.
+        #[arg(long)]
+        data: bool,
+        #[command(flatten)]
+        shared: Shared,
+    },
     /// Find the facts a task in words touches, with their neighbours.
     Context {
         text: String,
@@ -166,6 +176,88 @@ enum Command {
         #[command(subcommand)]
         command: PersonalCommand,
     },
+    /// Notes and features that people write on facts. Without a command, list them.
+    Knowledge {
+        /// Absolute path inside the checkout. Defaults to the current directory.
+        #[arg(long, global = true)]
+        path: Option<PathBuf>,
+        /// Workspace to use when the path is registered in several.
+        #[arg(long, global = true)]
+        workspace: Option<String>,
+        /// Print the answer body as the service sent it.
+        #[arg(long, global = true)]
+        json: bool,
+        /// Who wrote it, shown on the record. Defaults to cli, and an edit keeps the author.
+        #[arg(long, global = true)]
+        by: Option<String>,
+        #[command(subcommand)]
+        command: Option<KnowledgeCommand>,
+    },
+}
+
+#[derive(Subcommand)]
+enum KnowledgeCommand {
+    /// Write a note on facts. Up to 1000 characters.
+    Note {
+        text: String,
+        /// A fact key, a handle from an earlier answer, or path:start-end. Repeatable.
+        #[arg(long = "about")]
+        about: Vec<String>,
+    },
+    /// Write a feature: a title with the facts that belong to it, and an optional text.
+    Feature {
+        title: String,
+        /// Up to 1000 characters.
+        #[arg(long)]
+        text: Option<String>,
+        /// A fact key, a handle from an earlier answer, or path:start-end. Repeatable.
+        #[arg(long = "about")]
+        about: Vec<String>,
+    },
+    /// Change a record. What is left out stays. Saving again confirms its evidence.
+    Edit {
+        /// The record id, as the list shows it.
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        text: Option<String>,
+        /// Replaces the facts the record cites. Repeatable.
+        #[arg(long = "about")]
+        about: Vec<String>,
+    },
+    /// Forget a record and what it cites. A shared file stays until it is deleted too.
+    Forget {
+        /// The record id.
+        id: String,
+    },
+    /// What is new, changed, in conflict or not valid in .synapse/knowledge, and which records are
+    /// not shared yet.
+    Review,
+    /// Write records to .synapse/knowledge. Synapse never commits: commit the files yourself.
+    Export {
+        /// Record ids, as the list shows them.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        ids: Vec<String>,
+        /// Every record that is private, missing or changed. A blocked one stops it.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Take shared records from .synapse/knowledge into the checkout.
+    Import {
+        /// Record ids, as review shows them. Needed for a conflict or an older file.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        ids: Vec<String>,
+        /// Every new record and every update.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Keep the local text of records that the shared file changed, so they can be exported.
+    Keep {
+        /// Record ids, as review shows them.
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -228,7 +320,8 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Command::Serve { port } => service::run(&state_dir, port),
         Command::Init { path, workspace } => {
-            let checkout = open(&state_dir)?
+            let registry = open(&state_dir)?;
+            let checkout = registry
                 .register(&path, &workspace)
                 .map_err(|error| error.to_string())?;
             println!(
@@ -237,6 +330,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 checkout.workspace,
                 checkout.root.display()
             );
+            let waiting = synapse::exchange::incoming_count(&registry, &checkout)
+                .map_err(|error| error.to_string())?;
+            if waiting > 0 {
+                println!("{waiting} shared records to review: synapse knowledge review");
+            }
             Ok(())
         }
         Command::Status { json } => status(&state_dir, json),
@@ -286,6 +384,21 @@ fn run(cli: Cli) -> Result<(), String> {
         } => {
             let params = shared_params(&shared, walk_params(text, depth, data))?;
             ask(&state_dir, "/api/impact", &params, shared.json)
+        }
+        Command::Route {
+            from,
+            to,
+            data,
+            shared,
+        } => {
+            let mut params = walk_params(from, None, data);
+            params.push(("to", to));
+            ask(
+                &state_dir,
+                "/api/route",
+                &shared_params(&shared, params)?,
+                shared.json,
+            )
         }
         Command::Context { text, shared } => {
             let params = shared_params(&shared, vec![("q", text)])?;
@@ -392,7 +505,301 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::Personal { command } => personal(&state_dir, command),
+        Command::Knowledge {
+            path,
+            workspace,
+            json,
+            by,
+            command,
+        } => knowledge(&state_dir, path, workspace, json, by, command),
     }
+}
+
+/// The record commands. Each one asks the running service, which checks and stores the record.
+fn knowledge(
+    state_dir: &Path,
+    path: Option<PathBuf>,
+    workspace: Option<String>,
+    json: bool,
+    by: Option<String>,
+    command: Option<KnowledgeCommand>,
+) -> Result<(), String> {
+    let path = checkout_path(path.as_ref())?;
+    let mut scope = json!({"path": path});
+    match (by, &command) {
+        (Some(by), _) => scope["by"] = json!(by),
+        (None, Some(KnowledgeCommand::Edit { .. })) => {}
+        (None, _) => scope["by"] = json!("cli"),
+    }
+    if let Some(workspace) = &workspace {
+        scope["workspace"] = json!(workspace);
+    }
+    let mut params = vec![("path", path.clone())];
+    if let Some(workspace) = &workspace {
+        params.push(("workspace", workspace.clone()));
+    }
+    let saved = |answer: String| -> Result<(), String> {
+        if json {
+            println!("{answer}");
+        } else {
+            let made: Value = serde_json::from_str(&answer).map_err(|error| error.to_string())?;
+            println!("saved {}", made["id"].as_str().unwrap_or_default());
+        }
+        Ok(())
+    };
+    match command {
+        None => {
+            let answer = call(state_dir, "GET", "/api/knowledge", &params, None)?;
+            if json {
+                println!("{answer}");
+            } else {
+                print!("{}", cli::render_knowledge(&answer));
+            }
+            Ok(())
+        }
+        Some(KnowledgeCommand::Note { text, about }) => {
+            let mut body = scope;
+            body["kind"] = json!("note");
+            body["body"] = json!(text);
+            body["about"] = json!(about);
+            saved(call(
+                state_dir,
+                "POST",
+                "/api/knowledge/save",
+                &[],
+                Some(&body),
+            )?)
+        }
+        Some(KnowledgeCommand::Feature { title, text, about }) => {
+            let mut body = scope;
+            body["kind"] = json!("feature");
+            body["title"] = json!(title);
+            if let Some(text) = text {
+                body["body"] = json!(text);
+            }
+            body["about"] = json!(about);
+            saved(call(
+                state_dir,
+                "POST",
+                "/api/knowledge/save",
+                &[],
+                Some(&body),
+            )?)
+        }
+        Some(KnowledgeCommand::Edit {
+            id,
+            title,
+            text,
+            about,
+        }) => {
+            // The revision the list shows is the one the change is made against.
+            let listed: Value =
+                serde_json::from_str(&call(state_dir, "GET", "/api/knowledge", &params, None)?)
+                    .map_err(|error| error.to_string())?;
+            let row = listed["records"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["id"] == id.as_str()))
+                .ok_or("no such record")?;
+            let mut body = scope;
+            body["id"] = json!(id);
+            body["revision"] = row["revision"].clone();
+            if let Some(title) = title {
+                body["title"] = json!(title);
+            }
+            if let Some(text) = text {
+                body["body"] = json!(text);
+            }
+            if !about.is_empty() {
+                body["about"] = json!(about);
+            }
+            saved(call(
+                state_dir,
+                "POST",
+                "/api/knowledge/save",
+                &[],
+                Some(&body),
+            )?)
+        }
+        Some(KnowledgeCommand::Forget { id }) => {
+            let mut body = json!({"path": scope["path"], "id": id});
+            if let Some(workspace) = &workspace {
+                body["workspace"] = json!(workspace);
+            }
+            let answer = call(state_dir, "POST", "/api/knowledge/forget", &[], Some(&body))?;
+            if json {
+                println!("{answer}");
+            } else {
+                println!("forgot {id}");
+                let made: Value =
+                    serde_json::from_str(&answer).map_err(|error| error.to_string())?;
+                if made.get("shared").is_some() {
+                    println!(
+                        "its file .synapse/knowledge/{id}.json is still there: delete it too, or the record comes back as new"
+                    );
+                }
+            }
+            Ok(())
+        }
+        Some(KnowledgeCommand::Review) => {
+            let answer = call(state_dir, "GET", "/api/knowledge", &params, None)?;
+            if json {
+                println!("{answer}");
+            } else {
+                print!("{}", cli::render_review(&answer));
+            }
+            Ok(())
+        }
+        Some(KnowledgeCommand::Export { ids, all }) => {
+            let listed = listing(state_dir, &params)?;
+            let picks = choose(
+                &listed["records"],
+                &ids,
+                all,
+                &["private", "missing", "changed"],
+            )?;
+            if picks.is_empty() {
+                println!("nothing to export");
+                return Ok(());
+            }
+            let answer = call(
+                state_dir,
+                "POST",
+                "/api/knowledge/export",
+                &[],
+                Some(&batch_body(&params, &picks)),
+            )?;
+            let made: Value = serde_json::from_str(&answer).map_err(|error| error.to_string())?;
+            for file in made["written"].as_array().into_iter().flatten() {
+                println!("written {}", file.as_str().unwrap_or_default());
+            }
+            println!("Written to .synapse/knowledge. Commit them yourself.");
+            Ok(())
+        }
+        Some(KnowledgeCommand::Import { ids, all }) => {
+            let listed = listing(state_dir, &params)?;
+            let states: &[&str] = if all {
+                &["new", "update"]
+            } else {
+                &["new", "update", "older", "conflict"]
+            };
+            let picks = choose(&listed["incoming"], &ids, all, states)?;
+            if picks.is_empty() {
+                println!("nothing to import");
+                return Ok(());
+            }
+            let answer = call(
+                state_dir,
+                "POST",
+                "/api/knowledge/import",
+                &[],
+                Some(&batch_body(&params, &picks)),
+            )?;
+            let made: Value = serde_json::from_str(&answer).map_err(|error| error.to_string())?;
+            for id in made["records"].as_array().into_iter().flatten() {
+                println!("imported {}", id.as_str().unwrap_or_default());
+            }
+            Ok(())
+        }
+        Some(KnowledgeCommand::Keep { ids }) => {
+            let listed = listing(state_dir, &params)?;
+            let picks = choose(&listed["incoming"], &ids, false, &[])?;
+            let answer = call(
+                state_dir,
+                "POST",
+                "/api/knowledge/keep",
+                &[],
+                Some(&batch_body(&params, &picks)),
+            )?;
+            let made: Value = serde_json::from_str(&answer).map_err(|error| error.to_string())?;
+            for id in made["records"].as_array().into_iter().flatten() {
+                println!("kept {}", id.as_str().unwrap_or_default());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The answer to a listing of records, as a value.
+fn listing(state_dir: &Path, params: &[(&str, String)]) -> Result<Value, String> {
+    serde_json::from_str(&call(state_dir, "GET", "/api/knowledge", params, None)?)
+        .map_err(|error| error.to_string())
+}
+
+/// The records a shared write names, as (id, revision) pairs. With `all`, every row in one of the
+/// `states`, and a blocked row stops it. Without it, the ids given, each with the revision the
+/// listing shows.
+fn choose(
+    rows: &Value,
+    ids: &[String],
+    all: bool,
+    states: &[&str],
+) -> Result<Vec<(String, String)>, String> {
+    let rows = rows.as_array().map_or(&[][..], Vec::as_slice);
+    let revision = |row: &Value| row["revision"].as_str().unwrap_or_default().to_string();
+    if !all {
+        return ids
+            .iter()
+            .map(|id| {
+                rows.iter()
+                    .find(|row| row["id"] == id.as_str())
+                    .map(|row| (id.clone(), revision(row)))
+                    .ok_or_else(|| format!("no such record in this state: {id}"))
+            })
+            .collect();
+    }
+    let picked: Vec<&Value> = rows
+        .iter()
+        .filter(|row| {
+            states.contains(
+                &row["shared"]
+                    .as_str()
+                    .or(row["state"].as_str())
+                    .unwrap_or(""),
+            )
+        })
+        .collect();
+    let blocked: Vec<String> = picked
+        .iter()
+        .filter_map(|row| {
+            row["blocked"]
+                .as_str()
+                .map(|reason| format!("{}: {reason}", row["id"].as_str().unwrap_or_default()))
+        })
+        .collect();
+    if !blocked.is_empty() {
+        return Err(format!(
+            "blocked, nothing was exported:\n{}",
+            blocked.join("\n")
+        ));
+    }
+    Ok(picked
+        .iter()
+        .map(|row| {
+            (
+                row["id"].as_str().unwrap_or_default().to_string(),
+                revision(row),
+            )
+        })
+        .collect())
+}
+
+/// The body of an export, import or keep: the scope of the listing and the picked records.
+fn batch_body(params: &[(&str, String)], picks: &[(String, String)]) -> Value {
+    let named = |name: &str| {
+        params
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value)
+    };
+    let mut body = json!({"path": named("path").cloned().unwrap_or_default()});
+    if let Some(workspace) = named("workspace") {
+        body["workspace"] = json!(workspace);
+    }
+    body["records"] = picks
+        .iter()
+        .map(|(id, revision)| json!({"id": id, "revision": revision}))
+        .collect();
+    body
 }
 
 fn personal(state_dir: &Path, command: PersonalCommand) -> Result<(), String> {

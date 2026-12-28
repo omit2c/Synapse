@@ -6,7 +6,6 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::auth::random_hex;
 use crate::registry::Registry;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,16 +65,6 @@ pub struct Link {
 pub fn moves_data(kind: &str, source_key: &str) -> bool {
     matches!(kind, "binds" | "exposes" | "projects" | "reads" | "writes")
         || source_key.starts_with("fiori:")
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Annotation {
-    pub id: String,
-    pub subject: String,
-    pub body: String,
-    pub origin: String,
-    pub created_at: i64,
-    pub stale: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -286,45 +275,6 @@ impl Registry {
         rows.collect()
     }
 
-    /// Stores a note on `subject`. Each evidence path records its current digest.
-    pub fn annotate(
-        &self,
-        checkout: &str,
-        subject: &str,
-        body: &str,
-        origin: &str,
-        evidence: &[&str],
-    ) -> rusqlite::Result<String> {
-        let id = random_hex();
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO annotation (id, checkout_id, subject, body, origin, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, checkout, subject, body, origin, now_millis()],
-        )?;
-        for path in evidence {
-            let digest: Option<String> = tx
-                .query_row(
-                    "SELECT digest FROM file WHERE checkout_id = ?1 AND path = ?2",
-                    params![checkout, path],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            tx.execute(
-                "INSERT OR IGNORE INTO annotation_evidence (annotation_id, path, digest) VALUES (?1, ?2, ?3)",
-                params![id, path, digest.unwrap_or_default()],
-            )?;
-        }
-        tx.commit()?;
-        Ok(id)
-    }
-
-    /// Notes on `subject`. A note is stale when cited evidence changed or is gone.
-    pub fn annotations(&self, checkout: &str, subject: &str) -> rusqlite::Result<Vec<Annotation>> {
-        annotations_in(&self.conn(), checkout, subject)
-    }
-
     /// Indexing state of a checkout, or None before its first pass starts.
     pub fn index_status(&self, checkout: &str) -> rusqlite::Result<Option<IndexStatus>> {
         let mut conn = self.conn();
@@ -386,33 +336,6 @@ impl Registry {
         tx.execute("DELETE FROM file WHERE checkout_id = ?1", [checkout])?;
         tx.commit()
     }
-}
-
-/// Notes on `subject` in one checkout, read on `conn`.
-pub(crate) fn annotations_in(
-    conn: &Connection,
-    checkout: &str,
-    subject: &str,
-) -> rusqlite::Result<Vec<Annotation>> {
-    let mut stmt = conn.prepare(
-        "SELECT a.id, a.subject, a.body, a.origin, a.created_at, EXISTS ( \
-                SELECT 1 FROM annotation_evidence e WHERE e.annotation_id = a.id AND NOT EXISTS ( \
-                    SELECT 1 FROM file f WHERE f.checkout_id = a.checkout_id \
-                    AND f.path = e.path AND f.digest = e.digest AND e.digest <> '')) \
-             FROM annotation a WHERE a.checkout_id = ?1 AND a.subject = ?2 \
-             ORDER BY a.created_at, a.id",
-    )?;
-    let rows = stmt.query_map(params![checkout, subject], |row| {
-        Ok(Annotation {
-            id: row.get(0)?,
-            subject: row.get(1)?,
-            body: row.get(2)?,
-            origin: row.get(3)?,
-            created_at: row.get(4)?,
-            stale: row.get(5)?,
-        })
-    })?;
-    rows.collect()
 }
 
 pub(crate) fn links(

@@ -24,7 +24,7 @@ Runs on the developer's own computer as a loopback service. No account, no outsi
 
 ## Capabilities and Constraints
 
-- Three views: a folder, a file, and a trace of what a fact uses and what uses it.
+- Four views: a folder, a file, a trace of what a fact uses and what uses it, and the route between two facts.
 - At most 60 entries and 12 outside places per view.
 - Read only. It never changes project files.
 - Words used in the product: checkout, workspace, fact, link, gap, trace, stale, possible.

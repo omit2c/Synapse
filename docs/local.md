@@ -12,7 +12,7 @@ Synapse runs as one local process that listens on `127.0.0.1` only. Registration
 
 Override it with `--state-dir DIR` or `SYNAPSE_STATE_DIR`. On Unix the directory is created with mode 0700. It holds:
 
-- `synapse.db`: the registry, browser tokens, the file index, notes, saved tasks and personal notes.
+- `synapse.db`: the registry, browser tokens, the file index, records, saved tasks and personal notes.
 - `credential`: the local bearer credential, mode 0600.
 - `service.lock`: held by a running `serve`.
 - `open.lock`: held for a moment while a command opens the database.
@@ -78,7 +78,7 @@ These are never indexed, whatever an ignore file says:
 synapse rebuild [PATH] [--workspace NAME]
 ```
 
-Deletes the checkout's file rows and index state, so a running service reads every file again within a second or so. Results already cached for the same content are reused, and notes stay.
+Deletes the checkout's file rows and index state, so a running service reads every file again within a second or so. Results already cached for the same content are reused, and records stay.
 
 ## Tasks and notes
 
@@ -95,6 +95,10 @@ synapse personal unshare 1a2b3c4d
 ```
 
 Personal notes leave the state directory only through a task that shares them. No HTTP route or MCP tool lists tasks or notes, so an agent can resume a task only if someone gives it the id. `rebuild` keeps tasks: a resume after it reports only real changes. `forget` removes every row of the task. The calls are described in [queries](query.md#handover).
+
+## Records
+
+Notes and features that people write on facts, and how they are shared through Git under `.synapse/knowledge/`, are in [records](knowledge.md). The routes are `GET /api/knowledge`, `POST /api/knowledge/save`, `…/forget`, `…/export`, `…/import` and `…/keep`.
 
 ## Sign in to the browser
 
@@ -113,7 +117,7 @@ Every `/api/*` request needs `Authorization: Bearer <credential>` or the session
 3. `/api/*` needs a valid credential or session, else 401.
 4. A cookie-authenticated write must carry `Origin`, else 403.
 
-Routes: `GET /api/status` (each checkout carries its `index`), `POST /api/checkouts` (`{"root", "workspace"}`), `GET /api/resolve?path=&workspace=`, `POST /api/save` and `GET /api/resume`, described in [queries](query.md#handover). The query routes `GET /api/find`, `/api/explore`, `/api/impact`, `/api/context` and `/api/expand` are described in [queries](query.md), and `GET /api/map` in [the explorer](explorer.md). Every other `GET` path serves the web interface, which holds no project data. Responses send `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` that allows only the service itself.
+Routes: `GET /api/status` (each checkout carries its `index`), `POST /api/checkouts` (`{"root", "workspace"}`), `GET /api/resolve?path=&workspace=`, `POST /api/save` and `GET /api/resume`, described in [queries](query.md#handover). `GET /api/knowledge` and the `POST /api/knowledge/…` writes are described in [records](knowledge.md). The query routes `GET /api/find`, `/api/explore`, `/api/impact`, `/api/context` and `/api/expand` are described in [queries](query.md), and `GET /api/map` in [the explorer](explorer.md). Every other `GET` path serves the web interface, which holds no project data. Responses send `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` that allows only the service itself.
 
 ## Recovery
 

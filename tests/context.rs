@@ -11,11 +11,12 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use support::Fixture;
 use synapse::analyzers;
 use synapse::budget::estimate;
 use synapse::index::{reconcile, Mode};
+use synapse::knowledge;
 use synapse::query::{self, Handles};
 use synapse::registry::Registry;
 
@@ -393,6 +394,97 @@ fn links_that_move_data_leave_out_code_that_only_calls() {
         let asked = [("q", "ZSHIPMENT"), ("links", value)];
         assert_eq!(ask(&fixture, &handles, route, &asked).status, 400);
     }
+}
+
+#[test]
+fn a_route_runs_from_the_user_to_the_used_and_names_its_weakest_link() {
+    let fixture = Fixture::open("shipping", "route");
+    let handles = handles();
+    let route = |from: &str, to: &str, more: &[(&str, &str)]| {
+        let mut asked = vec![("q", from), ("to", to), ("budget", "5000")];
+        asked.extend(more);
+        ok(&fixture, &handles, "route", &asked)
+    };
+    let (app, table) = ("fiori:app/webapp", "sap:ERP/DATA/ZSHIPMENT");
+    let there = route(app, table, &[]);
+    let way = keys(&there);
+    assert_eq!(
+        (way[0].as_str(), way.last().unwrap().as_str()),
+        (app, table)
+    );
+    for (at, item) in there["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .skip(1)
+    {
+        assert_eq!(item["from"], at - 1);
+        assert!(item["via"].is_string() && item["seen"].is_string());
+    }
+    assert!(
+        there["hint"].as_str().unwrap().contains("is confirmed."),
+        "{there}"
+    );
+    // Asked the other way round, it is the same route.
+    assert_eq!(keys(&route(table, app, &[])), way);
+
+    // The other system has a table of the same name, and no link leads there.
+    let none = route(app, "sap:CRM/DATA/ZSHIPMENT", &[]);
+    let hint = none["hint"].as_str().unwrap();
+    assert!(
+        keys(&none).is_empty() && hint.starts_with("No route between"),
+        "{none}"
+    );
+
+    let action = "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT";
+    assert_eq!(keys(&route(action, table, &[])).len(), 3);
+    assert!(keys(&route(action, table, &[("links", "data")])).is_empty());
+    let nothing = route(app, "nowhere at all", &[]);
+    assert!(nothing["hint"]
+        .as_str()
+        .unwrap()
+        .starts_with("`nowhere at all`"));
+
+    for asked in [vec![("q", app)], vec![("q", app), ("to", "")]] {
+        assert_eq!(ask(&fixture, &handles, "route", &asked).status, 400);
+    }
+}
+
+#[test]
+fn a_route_prefers_confirmed_links_over_a_shorter_unclear_way() {
+    let fixture = Fixture::open("shop", "route-unclear");
+    let file = |path: &str, text: &str| write(&fixture.root, path, text);
+    file("amb/a.ts", "export function pick() {\n}\n");
+    file("amb/b.ts", "export function pick() {\n}\n");
+    file(
+        "amb/index.ts",
+        "export * from \"./a\";\nexport * from \"./b\";\n",
+    );
+    file(
+        "amb/step.ts",
+        "import { pick } from \"./a\";\nexport function step() {\n  pick();\n}\n",
+    );
+    let run = "import { pick } from \"./index\";\nimport { step } from \"./step\";\nexport function run() {\n  pick();\n  step();\n}\n";
+    file("amb/use.ts", run);
+    fixture.index();
+    let handles = handles();
+    let asked = [("q", "ts:amb/use#run"), ("to", "ts:amb/a#pick")];
+    let sure = ok(&fixture, &handles, "route", &asked);
+    assert_eq!(
+        keys(&sure),
+        ["ts:amb/use#run", "ts:amb/step#step", "ts:amb/a#pick"]
+    );
+
+    file("amb/use.ts", &run.replace("  step();\n", ""));
+    fixture.index();
+    let unclear = ok(&fixture, &handles, "route", &asked);
+    assert_eq!(keys(&unclear), ["ts:amb/use#run", "ts:amb/a#pick"]);
+    let hint = unclear["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("possibly uses") && hint.contains("run to pick"),
+        "{hint}"
+    );
 }
 
 #[test]
@@ -807,6 +899,60 @@ fn a_subject_is_found_the_way_people_write_it() {
 }
 
 #[test]
+fn a_file_stands_for_what_it_defines() {
+    let fixture = Fixture::open("shipping", "file-subject");
+    fixture.write("notes.md", "nothing here is read");
+    fixture.index();
+    let handles = handles();
+    // The key of an ABAP object does not have the path in it.
+    let view = "erp/#acme#r_shipment.ddls.asddls";
+    let answer = ok(&fixture, &handles, "impact", &[("q", view)]);
+    assert_eq!(keys(&answer)[0], "sap:ERP/DATA//ACME/R_SHIPMENT");
+    assert!(answer["items"][0].get("ambiguous").is_none(), "{answer}");
+    assert!(!answer["files"].as_array().unwrap().is_empty(), "{answer}");
+
+    // A file without facts claims no list of uses and no missing route.
+    for (route, more) in [
+        ("impact", None),
+        ("explore", None),
+        ("route", Some(("to", view))),
+    ] {
+        let mut asked = vec![("q", "notes.md")];
+        asked.extend(more);
+        let answer = ok(&fixture, &handles, route, &asked);
+        assert_eq!(keys(&answer), ["notes.md"], "{answer}");
+        assert!(answer.get("files").is_none(), "{answer}");
+        let hint = answer["hint"].as_str().unwrap();
+        assert!(hint.contains("found nothing in this file"), "{answer}");
+        assert!(!hint.contains("every direct use"), "{answer}");
+    }
+}
+
+#[test]
+fn a_data_object_wins_over_its_behavior_of_the_same_name() {
+    let fixture = Fixture::open("shipping", "data-over-behavior");
+    let handles = handles();
+    let from = |place: &str| fixture.root.join(place).to_str().unwrap().to_string();
+    let asked = |place: &str| {
+        let params = [("q", "/acme/r_shipment"), ("path", &from(place))];
+        ok(&fixture, &handles, "impact", &params)
+    };
+
+    let answer = asked("erp");
+    assert_eq!(keys(&answer)[0], "sap:ERP/DATA//ACME/R_SHIPMENT");
+    assert!(answer["items"][0].get("ambiguous").is_none(), "{answer}");
+    let hint = answer["hint"].as_str().unwrap();
+    assert!(hint.contains("also use this name: 1"), "{answer}");
+
+    // The path still chooses the behavior, and nothing chooses between two systems.
+    let answer = asked("erp/#acme#r_shipment.bdef.asbdef");
+    assert_eq!(keys(&answer)[0], "sap:ERP/BDEF//ACME/R_SHIPMENT");
+    let answer = asked(".");
+    assert_eq!(keys(&answer).len(), 2, "{answer}");
+    assert_eq!(answer["items"][0]["ambiguous"], true);
+}
+
+#[test]
 fn a_name_that_names_one_fact_is_the_subject() {
     let fixture = Fixture::open("shop", "name-subject");
     let handles = handles();
@@ -821,16 +967,21 @@ fn a_name_that_names_one_fact_is_the_subject() {
 fn notes_follow_their_item_and_turn_stale_after_an_edit() {
     let fixture = Fixture::open("shop", "notes");
     let handles = handles();
-    fixture
-        .registry
-        .annotate(
-            &fixture.checkout.id,
-            "ts:api/client#post",
-            "retries are not handled here",
-            "review",
-            &["api/client.ts"],
-        )
-        .unwrap();
+    let save = knowledge::Save::parse(
+        json!({"path": fixture.root, "kind": "note", "body": "retries are not handled here",
+               "about": ["ts:api/client#post"], "by": "review"})
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let reply = knowledge::save(
+        &fixture.registry,
+        &handles,
+        PRINCIPAL,
+        &fixture.checkout,
+        &save,
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
     let params = [("q", "ts:web/src/checkout/CheckoutForm#CheckoutForm")];
     let before = ok(&fixture, &handles, "explore", &params);
     assert_eq!(keys(&before)[5], "ts:api/client#post");

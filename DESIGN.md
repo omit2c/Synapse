@@ -86,6 +86,9 @@ Flat, with 1 px borders. Only overlays have a shadow and then no border: search 
 - **Station:** a card with an icon, a name and one line of facts. Dashed border: outside the view, or where the evidence stops. Ink border: on the lit way. Inverted: chosen.
 - **Line:** solid is confirmed, dashed is possible, heavier is more links. A double track moves data, a single one is any other use. A ring marks where it leaves, an arrowhead what it uses. A line never runs behind a station it does not serve.
 - **List row:** the chosen one has a tinted ground and an ink border.
+- **Record:** a note or feature as text, with its facts as buttons, its state in words, and its Edit, Forget and Still true buttons; its form opens in place below them.
+- **Knowledge view:** a panel in the map's place with three parts, To review, Not shared yet and Shared; two versions stand side by side from 900 px.
+- **Knowledge button:** a full-width secondary button under the search, with the number of records to review in words.
 
 ## Do's and Don'ts
 

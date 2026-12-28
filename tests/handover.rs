@@ -347,13 +347,26 @@ fn a_version_two_database_keeps_its_notes_after_migration() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
-    let body: String = conn
-        .query_row("SELECT body FROM annotation WHERE id = 'n1'", [], |row| {
-            row.get(0)
-        })
+    assert_eq!(version, 4);
+    let (kind, body, origin): (String, String, String) = conn
+        .query_row(
+            "SELECT kind, body, origin FROM record WHERE id = 'n1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
         .unwrap();
-    assert_eq!(body, "keep this note");
+    assert_eq!(
+        (kind.as_str(), body.as_str(), origin.as_str()),
+        ("note", "keep this note", "cli")
+    );
+    let cite: (String, String, i64) = conn
+        .query_row(
+            "SELECT path, key, start_line FROM record_cite WHERE record_id = 'n1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(cite, (String::new(), "fact".to_string(), 0));
 }
 
 // ---------------------------------------------------------------------------------------------

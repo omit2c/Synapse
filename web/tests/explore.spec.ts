@@ -1,75 +1,7 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { expect, test as base, type Page } from "@playwright/test";
-
-const BIN = process.env.SYNAPSE_BIN ?? fileURLToPath(new URL("../../target/debug/synapse", import.meta.url));
-const FIXTURES = fileURLToPath(new URL("../../fixtures", import.meta.url));
-
-// One service per test, on a scratch state dir and a copy of the fixtures,
-// so edits made by one test never reach another.
-type Service = {
-  url: string;
-  work: string;
-  login(): string;
-};
-
-const SHOP_FORM = "web/src/checkout/CheckoutForm.tsx";
-const SHOP_FORM_KEY = "ts:web/src/checkout/CheckoutForm#CheckoutForm";
-const SHIPPING_APP = "fiori:app/webapp";
-
-const test = base.extend<{ svc: Service }>({
-  svc: async ({}, use) => {
-    const root = mkdtempSync(join(tmpdir(), "synapse-web-"));
-    const state = join(root, "state");
-    const work = join(root, "work");
-    mkdirSync(state);
-    cpSync(FIXTURES, work, { recursive: true });
-    const env = { ...process.env, SYNAPSE_STATE_DIR: state };
-    const child: ChildProcess = spawn(BIN, ["serve", "--port", "0"], { env, stdio: ["ignore", "pipe", "pipe"] });
-    const url = await new Promise<string>((resolve, reject) => {
-      let out = "";
-      child.stdout?.on("data", (chunk: Buffer) => {
-        out += chunk.toString();
-        const match = out.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/);
-        if (match) resolve(match[1]);
-      });
-      child.on("exit", (code) => reject(new Error(`serve exited with ${code}`)));
-    });
-    const exited = new Promise<void>((resolve) => child.on("exit", () => resolve()));
-    try {
-      await use({
-        url,
-        work,
-        login: () => execFileSync(BIN, ["login"], { env, encoding: "utf8" }).trim(),
-      });
-    } finally {
-      child.kill();
-      await exited;
-      rmSync(root, { recursive: true, force: true });
-    }
-  },
-});
-
-async function signIn(page: Page, svc: Service) {
-  await page.goto(svc.login());
-  await page.goto(`${svc.url}/?r=1`);
-}
-
-async function register(page: Page, svc: Service, folder: string): Promise<string> {
-  const response = await page.request.post(`${svc.url}/api/checkouts`, {
-    headers: { Origin: svc.url },
-    data: { root: join(svc.work, folder), workspace: "main" },
-  });
-  expect(response.ok(), await response.text()).toBeTruthy();
-  return ((await response.json()) as { id: string }).id;
-}
-
-async function openView(page: Page, svc: Service, params: Record<string, string>) {
-  await page.goto(`${svc.url}/?r=1#${new URLSearchParams(params)}`);
-}
+import { expect } from "@playwright/test";
+import { SHIPPING_APP, SHOP_FORM, SHOP_FORM_KEY, openView, register, signIn, test } from "./support";
 
 test("starts clean, asks for a folder, and makes no outside requests", async ({ page, svc }) => {
   const origins = new Set<string>();
@@ -193,6 +125,31 @@ test("links that move data have their own line and can stand alone", async ({ pa
   await page.goBack();
   await expect(page).not.toHaveURL(/links=data/);
   await expect(usedBy.filter({ hasText: "handled-by" }).first()).toBeVisible();
+});
+
+test("a route runs from a chosen fact to one found by search", async ({ page, svc }) => {
+  await signIn(page, svc);
+  const checkout = await register(page, svc, "shipping");
+  await openView(page, svc, { c: checkout, in: "app/webapp/manifest.json", at: SHIPPING_APP });
+  await page.getByRole("button", { name: "Route to…" }).click();
+  const search = page.getByRole("combobox", { name: "Route from webapp to" });
+  await expect(search).toBeFocused();
+  await search.fill("ZSHIPMENT");
+  await page.getByRole("listbox", { name: "Search results" }).getByRole("option").filter({ hasText: "erp/zshipment" }).click();
+
+  await expect(page).toHaveURL(/to=sap/);
+  const route = page.getByRole("listbox", { name: "Stations" }).getByRole("option");
+  await expect(route.first()).toContainText("webapp");
+  await expect(route.last()).toContainText("ZSHIPMENT");
+  await expect(route.first()).toBeFocused();
+  await expect(page.getByText("Each link is confirmed.")).toBeVisible();
+  // The map shows the same stations, and the way to a chosen one is lit.
+  await expect(page.locator(".station")).toHaveCount(await route.count());
+  await route.last().click();
+  await expect(page.locator(".station[data-lit]")).toHaveCount(await route.count());
+
+  await openView(page, svc, { c: checkout, trace: SHIPPING_APP, to: "sap:CRM/DATA/ZSHIPMENT" });
+  await expect(page.getByText("No route between acme.shipment and ZSHIPMENT.")).toBeVisible();
 });
 
 test("keyboard-only path moves the selection and opens a fact", async ({ page, svc }) => {
