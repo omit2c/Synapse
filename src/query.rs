@@ -636,6 +636,23 @@ fn gather(
         // After the subject and before the details, so a small budget keeps the list of files.
         entries.splice(1..1, rows);
     }
+    if search.depth > 1 && matches!(search.kind, Kind::Explore | Kind::Impact) {
+        let mut ends = ends_of(&nodes);
+        if !ends.is_empty() {
+            let said = if search.kind == Kind::Explore {
+                "`ends` is where the chain stops, over any kind of link: a table, a fact that uses nothing more, or a name `outside` the index."
+            } else {
+                "`ends` is where the chain stops, over any kind of link: a service binding, an app, or what nothing else uses."
+            };
+            hint = Some(hint.map_or(String::new(), |hint| hint + " ") + said);
+            // Both lists come before the details. Many ends, such as tests, leave room for the files.
+            let rest = ends.split_off(ends.len().min(ENDS_FIRST));
+            let places = |entry: &Entry| matches!(entry.part, Part::File | Part::Mention);
+            let after = entries.iter().rposition(places).map_or(1, |last| last + 1);
+            entries.splice(after..after, rest);
+            entries.splice(1..1, ends);
+        }
+    }
     Ok(Gathered {
         snapshot,
         state,
@@ -643,6 +660,58 @@ fn gather(
         entries,
         limited,
     })
+}
+
+/// The ends that come before the files that use the subject.
+const ENDS_FIRST: usize = 20;
+
+/// The ends of a walk by file: service bindings, tables and apps, then what nothing leads beyond,
+/// the furthest first and tests last. After them come the names that are not in the index.
+fn ends_of(nodes: &[Node]) -> Vec<Entry> {
+    let border =
+        |node: &Node| matches!(node.loc.kind.as_str(), "service-binding" | "table" | "app");
+    let mut found: Vec<&Node> = nodes
+        .iter()
+        .filter(|node| node.end || (node.depth > 0 && border(node)))
+        .collect();
+    found.sort_by_key(|node| {
+        (
+            is_test(&node.loc),
+            !border(node),
+            std::cmp::Reverse(node.depth),
+        )
+    });
+    let mut files: Vec<(&Location, BTreeSet<u32>)> = Vec::new();
+    for Node { loc, .. } in found {
+        match files
+            .iter_mut()
+            .find(|(first, _)| first.path == loc.path && first.kind == loc.kind)
+        {
+            Some((_, lines)) => {
+                lines.insert(loc.start_line);
+            }
+            None => files.push((loc, BTreeSet::from([loc.start_line]))),
+        }
+    }
+    let mut ends: Vec<Entry> = files
+        .into_iter()
+        .map(|(loc, lines)| {
+            let mut entry = Entry::place(Part::End, &loc.path, &lines);
+            entry.value["kind"] = json!(loc.kind);
+            entry
+        })
+        .collect();
+    let mut outside = HashSet::new();
+    for unresolved in nodes.iter().flat_map(|node| &node.unresolved) {
+        if outside.insert(&unresolved.to) {
+            ends.push(Entry {
+                part: Part::End,
+                value: json!({"outside": unresolved.to}),
+                record: None,
+            });
+        }
+    }
+    ends
 }
 
 const FIND_NOTHING: &str = "Nothing matches. find takes one name or a part of a path. For a task in words use context. The text may still be in a file, so search the files too.";
@@ -716,6 +785,8 @@ enum Part {
     File,
     /// A file with the name of the subject in its text, and no link to it.
     Mention,
+    /// Where the walk ends: a file nothing leads beyond, or a name outside the index.
+    End,
 }
 
 struct Entry {
@@ -816,7 +887,7 @@ fn range(path: &str, start: u32, end: u32) -> String {
 /// The body for the first `count` entries of a gathered answer. `cost` is added by the fitting.
 /// `omitted` counts what the prefix leaves out, per part.
 fn render(gathered: &Gathered, count: usize) -> Value {
-    let mut lists: [Vec<Value>; 6] = Default::default();
+    let mut lists: [Vec<Value>; 7] = Default::default();
     for entry in &gathered.entries[..count] {
         lists[entry.part as usize].push(entry.value.clone());
     }
@@ -839,8 +910,8 @@ fn render(gathered: &Gathered, count: usize) -> Value {
     if let Some(hint) = &gathered.hint {
         body.insert("hint".into(), json!(hint));
     }
-    let shown: [usize; 6] = std::array::from_fn(|slot| lists[slot].len());
-    let [items, unresolved, gaps, notes, files, mentions] = lists;
+    let shown: [usize; 7] = std::array::from_fn(|slot| lists[slot].len());
+    let [items, unresolved, gaps, notes, files, mentions, ends] = lists;
     body.insert("items".into(), Value::Array(items));
     let mut omitted = Map::new();
     omitted.insert("items".into(), json!(omitted_of(Part::Item, shown[0])));
@@ -850,6 +921,7 @@ fn render(gathered: &Gathered, count: usize) -> Value {
         ("notes", Part::Note, notes),
         ("files", Part::File, files),
         ("mentions", Part::Mention, mentions),
+        ("ends", Part::End, ends),
     ] {
         if !list.is_empty() {
             body.insert(name.into(), Value::Array(list));
@@ -885,6 +957,8 @@ struct Node {
     seen: Option<String>,
     ambiguous: bool,
     depth: u32,
+    /// The walk came here and nothing leads further.
+    end: bool,
     unresolved: Vec<Unresolved>,
 }
 
@@ -897,6 +971,7 @@ impl Node {
             seen: None,
             ambiguous: false,
             depth: 0,
+            end: false,
             unresolved: Vec::new(),
         }
     }
@@ -1303,6 +1378,9 @@ fn walk(
             }
         };
         let links = edges_of(conn, checkout, &loc, dir, &mut limited)?;
+        if let Some(index) = parent {
+            nodes[index].end = depth > 0 && links.is_empty();
+        }
         if depth >= max_depth {
             deeper |= !links.is_empty();
             continue;
@@ -1341,6 +1419,7 @@ fn walk(
                 seen: Some(child.seen),
                 ambiguous: child.ambiguous,
                 depth: depth + 1,
+                end: false,
                 unresolved: Vec::new(),
             });
             if !child.ambiguous {
@@ -1443,6 +1522,7 @@ fn context(
                 seen: Some(child.seen),
                 ambiguous: child.ambiguous,
                 depth: 1,
+                end: false,
                 unresolved: Vec::new(),
             });
         }
