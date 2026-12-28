@@ -35,7 +35,8 @@ const WORDMARK = "text-[17px]/none font-semibold tracking-[-0.02em]";
 const CRUMB = "not-first:before:mr-1 not-first:before:text-muted not-first:before:content-['/']";
 const CRUMB_LINK = "text-muted no-underline [overflow-wrap:anywhere] hover:text-ink hover:underline underline-offset-3 aria-[current=page]:font-medium aria-[current=page]:text-ink";
 
-type View = { c: string | null; in: string; at: string | null; trace: string | null };
+/** `data` leaves only the links that move data. */
+type View = { c: string | null; in: string; at: string | null; trace: string | null; data: boolean };
 
 function readView(): View {
   const params = new URLSearchParams(location.hash.slice(1));
@@ -44,6 +45,7 @@ function readView(): View {
     in: params.get("in") ?? "",
     at: params.get("at") || null,
     trace: params.get("trace") || null,
+    data: params.get("links") === "data",
   };
 }
 
@@ -53,6 +55,7 @@ function hashOf(view: Partial<View>): string {
   if (view.in) params.set("in", view.in);
   if (view.at) params.set("at", view.at);
   if (view.trace) params.set("trace", view.trace);
+  if (view.data) params.set("links", "data");
   const text = params.toString();
   return text ? `#${text}` : "";
 }
@@ -81,8 +84,8 @@ type Content = {
   tracing: boolean;
 };
 
-type MapData = { c: string; body: MapBody };
-type TraceData = { c: string; q: string; explore: Answer; impact: Answer };
+type MapData = { c: string; data: boolean; body: MapBody };
+type TraceData = { c: string; q: string; data: boolean; explore: Answer; impact: Answer };
 
 function emptyTrace(message: string): Content {
   return {
@@ -98,7 +101,7 @@ function emptyTrace(message: string): Content {
 function contentOf(view: View, map: MapData | null, traces: TraceData | null): Content | null {
   if (view.trace) {
     if (!traces || traces.c !== view.c || traces.q !== view.trace) return null;
-    const key = `${view.c}|trace|${view.trace}`;
+    const key = `${view.c}|trace|${view.trace}|${traces.data}`;
     const { explore, impact } = traces;
     if (explore.items.length === 0) return emptyTrace("No fact has this name or key.");
     if (explore.items.every((item) => item.ambiguous && item.from === undefined)) {
@@ -124,7 +127,7 @@ function contentOf(view: View, map: MapData | null, traces: TraceData | null): C
   // The map of the folder before is shown until the new one arrives, but never that of another checkout.
   if (!map || map.c !== view.c) return null;
   const body = map.body;
-  const key = `${view.c}|in|${body.within}`;
+  const key = `${view.c}|in|${body.within}|${map.data}`;
   if (body.items) {
     return {
       model: fileModel(body, key),
@@ -166,7 +169,7 @@ export function App() {
   const navigate = useCallback((patch: Partial<View>, replace = false) => {
     const previous = viewRef.current;
     const next: View = { ...previous, ...patch };
-    const moved = next.c !== previous.c || next.in !== previous.in || next.trace !== previous.trace;
+    const moved = next.c !== previous.c || next.in !== previous.in || next.trace !== previous.trace || next.data !== previous.data;
     const url = `${location.pathname}${location.search}${hashOf(next)}`;
     if (replace || !moved) history.replaceState(null, "", url);
     else history.pushState(null, "", url);
@@ -250,7 +253,7 @@ export function App() {
     document.title = view.in ? `${view.in} · Synapse` : "Synapse";
   }, [view.in]);
 
-  const mapKey = current && !view.trace ? JSON.stringify([current.id, root, workspace, view.in, snapshot, reloads]) : null;
+  const mapKey = current && !view.trace ? JSON.stringify([current.id, root, workspace, view.in, view.data, snapshot, reloads]) : null;
   const [mapData, setMapData] = useState<MapData | null>(null);
   const [mapError, setMapError] = useState<string | null>(null);
 
@@ -258,12 +261,13 @@ export function App() {
     if (!current || mapKey === null) return;
     const controller = new AbortController();
     const within = view.in;
-    get<MapBody>("map", { path: root, workspace, within }, controller.signal)
+    const { data } = view;
+    get<MapBody>("map", { path: root, workspace, within, links: data ? "data" : undefined }, controller.signal)
       .then((body) => {
         if (controller.signal.aborted) return;
         reloading.current = false;
         setMapError(null);
-        setMapData({ c: current.id, body });
+        setMapData({ c: current.id, data, body });
         if (body.within !== within) {
           // A folder that holds one folder is shown as the folder inside it. Going up keeps climbing.
           const climb = climbing.current && within !== "" && body.within.startsWith(`${within}/`);
@@ -288,7 +292,7 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mapKey]);
 
-  const traceKey = current && view.trace ? JSON.stringify([current.id, root, workspace, view.trace, snapshot, reloads]) : null;
+  const traceKey = current && view.trace ? JSON.stringify([current.id, root, workspace, view.trace, view.data, snapshot, reloads]) : null;
   const [traceData, setTraceData] = useState<TraceData | null>(null);
   const [traceError, setTraceError] = useState<string | null>(null);
 
@@ -296,7 +300,7 @@ export function App() {
     if (!current || traceKey === null || !view.trace) return;
     const controller = new AbortController();
     // Depth 8 is the shortest that reaches the SAP table in the shipping fixture; the guide's 3 stops above it.
-    const args = { path: root, workspace, q: view.trace, budget: 7500, depth: 8 };
+    const args = { path: root, workspace, q: view.trace, budget: 7500, depth: 8, links: view.data ? "data" : undefined };
     Promise.all([
       get<Answer>("explore", args, controller.signal),
       // Its lists of ends and files come first and is not shown here, so it gets room of its own.
@@ -306,7 +310,7 @@ export function App() {
         if (controller.signal.aborted) return;
         reloading.current = false;
         setTraceError(null);
-        setTraceData({ c: current.id, q: args.q, explore, impact });
+        setTraceData({ c: current.id, q: args.q, data: view.data, explore, impact });
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
@@ -693,7 +697,7 @@ export function App() {
                     <li key={`${index}-${crumb.path}`} className={CRUMB}>
                       <a
                         className={CRUMB_LINK}
-                        href={hashOf({ c: view.c, in: crumb.path, at: null, trace: null })}
+                        href={hashOf({ ...view, in: crumb.path, at: null, trace: null })}
                         aria-current={last ? "page" : undefined}
                         onClick={(event) => {
                           event.preventDefault();
@@ -731,7 +735,7 @@ export function App() {
             )}
           </div>
           <div className="relative min-h-0 min-w-0 overflow-hidden [grid-area:map]">
-            <MapView model={content?.model ?? null} selected={view.at} fitSignal={fitSignal} onPick={onPick} />
+            <MapView model={content?.model ?? null} selected={view.at} fitSignal={fitSignal} data={view.data} onData={(data) => navigate({ data })} onPick={onPick} />
           </div>
           {detail && (
             <aside className={DETAIL} aria-label="Details">

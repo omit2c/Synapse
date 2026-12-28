@@ -20,10 +20,10 @@ export type Station = {
 };
 
 /**
- * `why` says in words where the link comes from. `points` runs from the user to the used. In a crowded
+ * `data` is a link that moves data. `why` says in words where the link comes from. `points` runs from the user to the used. In a crowded
  * plan only the `main` lines show until a station is chosen.
  */
-export type Line = { main: boolean; from: number; to: number; count: number; possible: boolean; why: string; points: Point[] };
+export type Line = { main: boolean; from: number; to: number; count: number; possible: boolean; data: boolean; why: string; points: Point[] };
 
 /** `view` names the place the model shows, so the map frames it once per place. */
 export type Model = { view: string; stations: Station[]; lines: Line[]; loose: Point | null; width: number; height: number };
@@ -37,6 +37,11 @@ export function shortName(key: string): string {
 export function systemLabel(key: string): string {
   const system = /^sap:([^/]+)\//.exec(key)?.[1] ?? ".";
   return system === "." ? "" : `${system} · `;
+}
+
+/** Whether a link moves data. The service decides by the same rule, `moves_data` in `graph.rs`. */
+function movesData(via: string | undefined, user: string): boolean {
+  return ["binds", "exposes", "projects", "reads", "writes"].includes(via ?? "") || user.startsWith("fiori:");
 }
 
 export function pathLabel(id: string, within: string): string {
@@ -402,7 +407,8 @@ function linesOf(links: Link[], stations: Draft[]): DraftLine[] {
     to: link.to,
     count: link.count,
     possible: link.possible === true,
-    why: `${stations[link.from].label} ${link.possible ? "possibly uses" : "uses"} ${stations[link.to].label}, ${counted(link.count, "link")}`,
+    data: link.data === true,
+    why: `${stations[link.from].label} ${link.possible ? "possibly uses" : "uses"} ${stations[link.to].label}, ${counted(link.count, "link")}${link.data ? ", moves data" : ""}`,
   }));
 }
 
@@ -507,6 +513,7 @@ export function traceModel(explore: Answer, impact: Answer | null, view: string)
       to,
       count: 1,
       possible,
+      data: movesData(via, rows[from].key),
       why: `${stations[from].label} ${possible ? "possibly uses" : "uses"} ${target}${via ? ` · ${via}` : ""}${seen ? `, seen in ${seen}` : ""}`,
     });
   });

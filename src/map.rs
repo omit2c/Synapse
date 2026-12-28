@@ -39,6 +39,8 @@ struct Group {
 struct Bond {
     count: usize,
     certain: bool,
+    /// At least one edge moves data.
+    data: bool,
 }
 
 /// Where the end of an edge is on the map.
@@ -51,7 +53,8 @@ enum Place {
     Outside(String),
 }
 
-/// Answers for the folder or file `within`, relative to the checkout. The root is empty.
+/// Answers for the folder or file `within`, relative to the checkout. The root is empty. `data` leaves
+/// only the links that move data.
 pub(crate) fn answer(
     registry: &Registry,
     handles: &Mutex<Handles>,
@@ -59,6 +62,7 @@ pub(crate) fn answer(
     path: &Path,
     workspace: Option<&str>,
     within: &str,
+    data: bool,
 ) -> Reply {
     let checkout = match registry.resolve(path, workspace) {
         Ok(checkout) => checkout,
@@ -108,7 +112,7 @@ pub(crate) fn answer(
                 })
             })
             .collect();
-        let (outside, links) = connect(&edges, shown.len(), |key, path| {
+        let (outside, links) = connect(&edges, data, shown.len(), |key, path| {
             if path == within {
                 slots
                     .get(key)
@@ -134,11 +138,12 @@ pub(crate) fn answer(
             .flat_map(|(slot, (_, group))| group.files.iter().map(move |f| (f.as_str(), slot)))
             .collect();
         let prefix = prefix_of(&folder);
-        let (outside, links) = connect(&edges, shown.len(), |_, path| match slots.get(path) {
-            Some(slot) => Place::Shown(*slot),
-            None if path.starts_with(&prefix) => Place::Omitted,
-            None => Place::Outside(neighbour(&folder, path)),
-        });
+        let (outside, links) =
+            connect(&edges, data, shown.len(), |_, path| match slots.get(path) {
+                Some(slot) => Place::Shown(*slot),
+                None if path.starts_with(&prefix) => Place::Omitted,
+                None => Place::Outside(neighbour(&folder, path)),
+            });
         let groups: Vec<Value> = shown
             .iter()
             .map(|(id, group)| {
@@ -198,6 +203,7 @@ fn facts(conn: &Connection, checkout: &str) -> rusqlite::Result<Vec<Fact>> {
 struct Edge {
     path: String,
     source: String,
+    data: bool,
     /// The key and path of each fact it leads to. Several mean that it is not clear which.
     targets: Vec<(String, String)>,
 }
@@ -210,7 +216,7 @@ fn edges(conn: &Connection, checkout: &str, facts: &[Fact]) -> rusqlite::Result<
     }
     let mut resolved: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut stmt = conn.prepare(
-        "SELECT path, source_key, target_key FROM edge \
+        "SELECT path, source_key, target_key, kind FROM edge \
          WHERE checkout_id = ?1 AND kind <> 'forwards' AND target_key NOT LIKE 'npm:%' \
          ORDER BY path, source_key, target_key",
     )?;
@@ -231,9 +237,11 @@ fn edges(conn: &Connection, checkout: &str, facts: &[Fact]) -> rusqlite::Result<
                 targets
             }
         };
+        let source: String = row.get(1)?;
         edges.push(Edge {
             path: row.get(0)?,
-            source: row.get(1)?,
+            data: graph::moves_data(&row.get::<_, String>(3)?, &source),
+            source,
             targets,
         });
     }
@@ -242,9 +250,14 @@ fn edges(conn: &Connection, checkout: &str, facts: &[Fact]) -> rusqlite::Result<
 
 /// Sums up the edges between places. Returns the places outside, which take the slots from
 /// `first` on, and the links between slots.
-fn connect(edges: &[Edge], first: usize, place: impl Fn(&str, &str) -> Place) -> (Value, Value) {
+fn connect(
+    edges: &[Edge],
+    data: bool,
+    first: usize,
+    place: impl Fn(&str, &str) -> Place,
+) -> (Value, Value) {
     let mut bonds: BTreeMap<(Place, Place), Bond> = BTreeMap::new();
-    for edge in edges {
+    for edge in edges.iter().filter(|edge| edge.data || !data) {
         let from = place(&edge.source, &edge.path);
         let mut targets: Vec<Place> = edge
             .targets
@@ -263,6 +276,7 @@ fn connect(edges: &[Edge], first: usize, place: impl Fn(&str, &str) -> Place) ->
             let bond = bonds.entry((from.clone(), to)).or_default();
             bond.count += 1;
             bond.certain |= certain;
+            bond.data |= edge.data;
         }
     }
 
@@ -294,6 +308,9 @@ fn connect(edges: &[Edge], first: usize, place: impl Fn(&str, &str) -> Place) ->
         let mut link = json!({"from": from, "to": to, "count": bond.count});
         if !bond.certain {
             link["possible"] = json!(true);
+        }
+        if bond.data {
+            link["data"] = json!(true);
         }
         links.push(link);
     }

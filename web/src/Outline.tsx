@@ -28,7 +28,7 @@ function linkLines(links: Link[], index: number, name: (index: number) => string
       const outgoing = link.from === index;
       const other = name(outgoing ? link.to : link.from);
       const verb = outgoing ? "uses" : "used by";
-      return `${link.possible ? "possibly " : ""}${verb} ${other}, ${plural(link.count, "link")}`;
+      return `${link.possible ? "possibly " : ""}${verb} ${other}, ${plural(link.count, "link")}${link.data ? ", moves data" : ""}`;
     });
 }
 

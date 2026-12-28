@@ -60,6 +60,14 @@ pub struct Link {
     pub targets: Vec<String>,
 }
 
+/// Whether an edge moves data: a read, a write, a projection, or a step from an app over its service
+/// to the data. An association only offers a way, and behavior code is no data. The web interface
+/// draws these links apart and repeats this rule in `layout.ts`.
+pub fn moves_data(kind: &str, source_key: &str) -> bool {
+    matches!(kind, "binds" | "exposes" | "projects" | "reads" | "writes")
+        || source_key.starts_with("fiori:")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Annotation {
     pub id: String,

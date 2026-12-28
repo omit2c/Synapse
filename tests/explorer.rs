@@ -128,7 +128,10 @@ fn sap_systems_stay_apart() {
     let fixture = Fixture::open("shipping", "map-sap");
     let map = map(&fixture, "");
     assert_eq!(ids(&map), ["app/webapp", "crm", "erp"]);
-    assert_eq!(map["links"], json!([{"from": 0, "to": 2, "count": 2}]));
+    assert_eq!(
+        map["links"],
+        json!([{"from": 0, "to": 2, "count": 2, "data": true}])
+    );
 }
 
 #[test]
@@ -148,4 +151,19 @@ fn wrong_requests_are_refused() {
     }
     let (status, _) = get(&fixture, &handles, "find", "q=x&within=web");
     assert_eq!(status, 400);
+}
+
+#[test]
+fn a_map_can_show_only_the_links_that_move_data() {
+    let fixture = Fixture::open("shipping", "map-data");
+    let links = |rest: &str| {
+        let (status, body) = get(&fixture, &handles(), "map", &format!("within=erp{rest}"));
+        assert_eq!(status, 200, "{body}");
+        body["links"].as_array().unwrap().clone()
+    };
+    let (all, data) = (links(""), links("&links=data"));
+    assert!(!data.is_empty() && data.len() < all.len());
+    assert!(data.iter().all(|link| link["data"] == true));
+    let moving = all.iter().filter(|link| link["data"] == true).count();
+    assert_eq!(moving, data.len());
 }

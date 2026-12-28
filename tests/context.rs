@@ -365,6 +365,37 @@ fn a_deep_answer_starts_with_the_ends_of_the_chain() {
 }
 
 #[test]
+fn links_that_move_data_leave_out_code_that_only_calls() {
+    let fixture = Fixture::open("shipping", "data-links");
+    let handles = handles();
+    let impact = |more: &[(&str, &str)]| {
+        let mut asked = vec![
+            ("q", "sap:ERP/DATA/ZSHIPMENT"),
+            ("depth", "12"),
+            ("budget", "20000"),
+        ];
+        asked.extend(more);
+        ok(&fixture, &handles, "impact", &asked)
+    };
+    let (all, data) = (impact(&[]), impact(&[("links", "data")]));
+    let action = "sap:ERP/BDEF//ACME/R_SHIPMENT#SHIPMENT~ACCEPTSHIPMENT";
+    assert!(keys(&all).iter().any(|key| key == action));
+    // The behavior calls code that reads the table, which is no way for data to the app.
+    assert!(keys(&data).iter().all(|key| key != action), "{data}");
+    assert!(
+        keys(&data).iter().any(|key| key == "fiori:app/webapp"),
+        "{data}"
+    );
+    // No text search: a name does not tell what kind of link it would be.
+    assert!(data["mentions"].is_null() && data["omitted"]["mentions"].is_null());
+
+    for (route, value) in [("find", "data"), ("impact", "code")] {
+        let asked = [("q", "ZSHIPMENT"), ("links", value)];
+        assert_eq!(ask(&fixture, &handles, route, &asked).status, 400);
+    }
+}
+
+#[test]
 fn impact_of_a_class_goes_through_its_members() {
     let fixture = Fixture::open("shipping", "impact-class");
     let handles = handles();

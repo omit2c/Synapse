@@ -34,7 +34,7 @@ Add a folder with the form on first use, or with the `Add folder` button later. 
 The map is drawn like a transit plan: small cards are the stations, and lines connect them.
 
 - The map shows one folder: a station for each folder and file in it. Opening a file shows its facts. A station with a dashed border is outside the view.
-- Lines are links. An arrow points to the part that is used, which stands to the right of what uses it where possible. A dashed line is a link that may exist: the analysis found a possible target but could not confirm it. A heavier line stands for more links. Point at a line to read what it stands for.
+- Lines are links. An arrow points to the part that is used, which stands to the right of what uses it where possible. A dashed line is a link that may exist: the analysis found a possible target but could not confirm it. A heavier line stands for more links. A double track moves data: a read, a write, a projection, or a step from an app over its service to the data. Point at a line to read what it stands for.
 - All links that leave a station the same way share one line up to where they branch.
 - Choosing a station lights its lines. In a trace it lights the way from the subject to that station. Selecting a fact also shows its source lines and any notes.
 - A crowded map shows its main lines first: the heaviest ones that connect everything, about one per station. Choosing a station shows all of its lines, and `Show all lines` shows every one. The outline always lists all links.
@@ -47,7 +47,7 @@ There are three views, and the address holds the current one, so back, forward a
 - **File** (`in=`): the facts of one file, and the places they link to.
 - **Trace** (`trace=`): what a fact uses, to the right, and what uses it, to the left. It follows up to 8 links, enough to get from a SAP app's manifest to its tables, and at most 6000 tokens of answer for each side. A fact on both sides is listed on both. "stops here" marks a name that could not be resolved. A trace shows what a change could reach; it does not prove that a path runs.
 
-`at=` is the selected entry in any of them.
+`at=` is the selected entry in any of them. `links=data`, or the button `Data only` on the map, leaves only the links that move data. In a folder that shows how the parts of a project pass data on, in a trace where the data of a fact comes from and ends up. An association offers a way to data but does not move any, so it is left out.
 
 ## Keys
 
@@ -68,13 +68,13 @@ On a phone the outline sits below the map and the details open as a sheet.
 
 ## Map API
 
-`GET /api/map?path=&workspace=&within=` returns the body the map is drawn from:
+`GET /api/map?path=&workspace=&within=&links=` returns the body the map is drawn from:
 
 - `within`: the folder shown, or empty for the checkout.
 - `groups`: folders and files, with counts of facts, gaps and unresolved names.
 - `items`: in place of `groups` when `within` is a file: its facts, with their kind, location and handle.
 - `outside`: folders and files outside the view that have links with it.
-- `links`: `from`, `to`, `count` and `possible` (dashed when true). The two ends are positions in `groups` or `items`, continued by `outside`.
+- `links`: `from`, `to`, `count`, `possible` (dashed when true) and `data` (true when at least one of the links moves data). With `links=data` only those are listed. The two ends are positions in `groups` or `items`, continued by `outside`.
 - `omitted`: how many entries were left out of the view.
 
 The explorer uses the same query routes as the command line and the MCP adapter for details: `/api/find`, `/api/explore`, `/api/impact` and `/api/expand`. See [queries](query.md). `/api/expand` takes a handle and a budget only; a path or workspace is refused with status 400.

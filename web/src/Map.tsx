@@ -11,6 +11,9 @@ type Props = {
   model: Model | null;
   selected: string | null;
   fitSignal: number;
+  /** Only links that move data are shown. */
+  data: boolean;
+  onData(data: boolean): void;
   onPick(id: string, double: boolean): void;
 };
 
@@ -66,18 +69,26 @@ function litLines(model: Model, id: string | null): Set<number> {
   return lit;
 }
 
+/** Room for the arrowhead, which ends a line that moves data instead of lying on it. */
+const HEAD = 9;
+
+function trimmed(points: Point[]): Point[] {
+  const [before, [x, y]] = points.slice(-2);
+  return [...points.slice(0, -1), [x + (before[0] < x ? -HEAD : HEAD), y]];
+}
+
 const weightOf = (line: Line) => Math.min(3, 1.25 + 0.3 * Math.log2(line.count));
 
 function Plan({ model, selected, hover, all }: { model: Model; selected: string | null; hover: string | null; all: boolean }) {
   const lit = useMemo(() => litLines(model, hover ?? selected), [model, hover, selected]);
   const ends = new Set([...lit].flatMap((index) => [model.lines[index].from, model.lines[index].to]));
-  const paths = useMemo(() => model.lines.map((line) => pathOf(line.points)), [model]);
+  const paths = useMemo(() => model.lines.map((line) => pathOf(line.data ? trimmed(line.points) : line.points)), [model]);
   const rest = all && model.lines.some((line) => !line.main) ? "many" : "rest";
   // Dashed lines first, so that a confirmed line covers a possible one where they share a track. Lit ones last.
   const order = model.lines
     .map((_, index) => index)
     .filter((index) => all || model.lines[index].main || lit.has(index))
-    .sort((a, b) => Number(lit.has(a)) - Number(lit.has(b)) || Number(model.lines[b].possible) - Number(model.lines[a].possible));
+    .sort((a, b) => Number(lit.has(a)) - Number(lit.has(b)) || Number(model.lines[b].possible) - Number(model.lines[a].possible) || Number(model.lines[a].data) - Number(model.lines[b].data));
   return (
     <>
       <svg className="absolute top-0 left-0 overflow-visible" width={model.width} height={model.height} focusable="false">
@@ -87,19 +98,26 @@ function Plan({ model, selected, hover, all }: { model: Model; selected: string 
               <path className={`head-${tone}`} d="M0 0 8 4 0 8z" />
             </marker>
           ))}
+          {["rest", "many", "quiet", "lit"].map((tone) => (
+            <marker key={tone} id={`end-${tone}`} viewBox="0 0 8 8" markerWidth="9" markerHeight="9" refX="0" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+              <path className={`head-${tone}`} d="M0 0 8 4 0 8z" />
+            </marker>
+          ))}
         </defs>
         {order.map((index) => {
           const line = model.lines[index];
           const tone = lit.has(index) ? "lit" : lit.size > 0 ? "quiet" : rest;
+          const width = weightOf(line) + (tone === "lit" ? 0.75 : 0);
           return (
             <g key={index} fill="none">
               <path
                 className={`line-${tone}`}
                 d={paths[index]}
-                strokeWidth={weightOf(line) + (tone === "lit" ? 0.75 : 0)}
+                strokeWidth={line.data ? 2 * width + 2 : width}
                 strokeDasharray={line.possible ? "5 5" : undefined}
-                markerEnd={`url(#arrow-${tone})`}
+                markerEnd={line.data ? undefined : `url(#arrow-${tone})`}
               />
+              {line.data && <path data-moves="" d={paths[index]} stroke="var(--color-ground)" strokeWidth="2" markerEnd={`url(#end-${tone})`} />}
               <path data-line={index} d={paths[index]} stroke="transparent" strokeWidth="14" pointerEvents="stroke" />
             </g>
           );
@@ -139,7 +157,7 @@ function Plan({ model, selected, hover, all }: { model: Model; selected: string 
 
 type Tip = { x: number; y: number; lines: string[] };
 
-export default function MapView({ model, selected, fitSignal, onPick }: Props) {
+export default function MapView({ model, selected, fitSignal, data, onData, onPick }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [view, setView] = useState<View>({ k: 1, x: 0, y: 0 });
@@ -293,6 +311,8 @@ export default function MapView({ model, selected, fitSignal, onPick }: Props) {
   const plan = useMemo(() => (model ? <Plan model={model} selected={selected} hover={hover} all={all} /> : null), [model, selected, hover, all]);
   const crowded = model?.lines.some((line) => !line.main);
   const possible = model?.lines.some((line) => line.possible);
+  const plain = model?.lines.some((line) => !line.data);
+  const moving = model?.lines.some((line) => line.data);
 
   return (
     <div
@@ -333,20 +353,32 @@ export default function MapView({ model, selected, fitSignal, onPick }: Props) {
           ))}
         </div>
       )}
-      {drawn && model.lines.length > 0 && (
+      {((drawn && model.lines.length > 0) || data) && (
         <div className="pointer-events-none absolute right-40 bottom-4 left-5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-muted">
-          <span className="flex items-center gap-2">
-            <Sample /> uses
-          </span>
+          {plain && (
+            <span className="flex items-center gap-2">
+              <Sample /> uses
+            </span>
+          )}
+          {moving && (
+            <span className="flex items-center gap-2">
+              <Sample data /> moves data
+            </span>
+          )}
           {possible && (
             <span className="flex items-center gap-2">
               <Sample dashed /> possibly uses
             </span>
           )}
           <span className="max-desk:hidden">Heavier means more links</span>
+          {(data || (moving && plain)) && (
+            <button type="button" className="secondary pointer-events-auto text-[12px]" onPointerDown={(event) => event.stopPropagation()} onClick={() => onData(!data)}>
+              {data ? "Show all links" : "Data only"}
+            </button>
+          )}
           {crowded && (
             <button type="button" className="secondary pointer-events-auto text-[12px]" onPointerDown={(event) => event.stopPropagation()} onClick={() => setAll(!all)}>
-              {all ? "Show main lines" : `Show all ${model.lines.length} lines`}
+              {all ? "Show main lines" : `Show all ${model?.lines.length} lines`}
             </button>
           )}
         </div>
@@ -366,10 +398,11 @@ export default function MapView({ model, selected, fitSignal, onPick }: Props) {
   );
 }
 
-function Sample({ dashed = false }: { dashed?: boolean }) {
+function Sample({ dashed = false, data = false }: { dashed?: boolean; data?: boolean }) {
   return (
     <svg width="28" height="8" aria-hidden="true" fill="none" className="line-rest">
-      <path d="M0 4h21" strokeWidth="1.5" strokeDasharray={dashed ? "5 5" : undefined} />
+      <path d="M0 4h21" strokeWidth={data ? 5 : 1.5} strokeDasharray={dashed ? "5 5" : undefined} />
+      {data && <path d="M0 4h21" stroke="var(--color-ground)" strokeWidth="2" />}
       <path d="M20 0 28 4 20 8z" className="head-rest" />
     </svg>
   );
