@@ -1,9 +1,10 @@
 // The detail panel: the source of a fact with its real line numbers, the counts of a folder or file,
 // or the list of files that failed to index.
 
-import type { FileError, Gap, Group, Node, Note } from "./api";
+import type { FileError, Gap, Group, KnowledgeRecord, Node } from "./api";
 import { Icon } from "./icons";
 import { fileOf, shortName } from "./layout";
+import { FactRecords, type Ctx } from "./Review";
 
 // Class lists that repeat in this file. Tailwind sees them as literal strings, so they stay whole.
 const HEAD = "flex items-center justify-between gap-3";
@@ -27,7 +28,9 @@ export type Detail =
       blocks: Block[] | null;
       sourceError: string | null;
       more: boolean;
-      notes: Note[];
+      /** The records that cite this fact, and every feature, for the form that adds to one. */
+      records: KnowledgeRecord[];
+      features: KnowledgeRecord[];
       gaps: Gap[];
       tracing: boolean;
       /** The trace starts here. */
@@ -36,6 +39,7 @@ export type Detail =
 
 type Props = {
   detail: Detail;
+  ctx: Ctx;
   onClose(): void;
   onOpen(): void;
   onTrace(key: string): void;
@@ -56,7 +60,7 @@ export function CodeBlock({ block }: { block: Block }) {
   );
 }
 
-export function DetailPanel({ detail, onClose, onOpen, onTrace, onRoute, onOpenFile, onMore }: Props) {
+export function DetailPanel({ detail, ctx, onClose, onOpen, onTrace, onRoute, onOpenFile, onMore }: Props) {
   const close = (
     <button type="button" className="-mr-1.5 grid size-8 place-items-center rounded-lg text-muted hover:bg-tint hover:text-ink" aria-label="Close" title="Close (Esc)" onClick={onClose}>
       <Icon name="close" />
@@ -169,17 +173,8 @@ export function DetailPanel({ detail, onClose, onOpen, onTrace, onRoute, onOpenF
           Show more
         </button>
       )}
-      {detail.notes.length > 0 && (
-        <>
-          <h3 className={H3}>Notes</h3>
-          {detail.notes.map((note, index) => (
-            <p key={index} className={NOTE}>
-              {note.stale ? "Stale. " : ""}
-              {note.origin}: {note.body}
-            </p>
-          ))}
-        </>
-      )}
+      <h3 className={H3}>Notes and features</h3>
+      <FactRecords key={key} fact={key} records={detail.records} features={detail.features} ctx={ctx} />
       {detail.gaps.length > 0 && (
         <>
           <h3 className={H3}>Gaps</h3>

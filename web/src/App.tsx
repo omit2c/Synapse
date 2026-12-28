@@ -10,19 +10,21 @@ import {
   type Checkout,
   type Gap,
   type Group,
+  type Knowledge,
   type MapBody,
   type Node,
-  type Note,
   type Source,
   type Status,
 } from "./api";
 import { fileModel, fileOf, folderModel, parentOf, shortName, systemLabel, traceModel, type Model, type Trace } from "./layout";
 import { fileSections, folderSections, Outline, pickerSections, reachLines, routeSections, traceSections, type Row, type Section } from "./Outline";
 import { DetailPanel, type Block, type Detail } from "./Source";
+import { KnowledgeView, type Ctx } from "./Review";
 import { Icon } from "./icons";
 import MapView from "./Map";
 
 const RELOADED = "The code changed. This view was reloaded.";
+const NONE: never[] = [];
 
 // Class lists that repeat in this file.
 const NOTICE = "m-0 rounded-lg bg-tint px-3 py-2 text-[13px]";
@@ -35,8 +37,11 @@ const WORDMARK = "text-[17px]/none font-semibold tracking-[-0.02em]";
 const CRUMB = "not-first:before:mr-1 not-first:before:text-muted not-first:before:content-['/']";
 const CRUMB_LINK = "text-muted no-underline [overflow-wrap:anywhere] hover:text-ink hover:underline underline-offset-3 aria-[current=page]:font-medium aria-[current=page]:text-ink";
 
-/** With `to` the trace is a route that ends there. `data` leaves only the links that move data. */
-type View = { c: string | null; in: string; at: string | null; trace: string | null; to: string | null; data: boolean };
+/**
+ * With `to` the trace is a route that ends there. `data` leaves only the links that move data.
+ * `review` puts the knowledge view in place of the map.
+ */
+type View = { c: string | null; in: string; at: string | null; trace: string | null; to: string | null; data: boolean; review: boolean };
 
 function readView(): View {
   const params = new URLSearchParams(location.hash.slice(1));
@@ -47,6 +52,7 @@ function readView(): View {
     trace: params.get("trace") || null,
     to: params.get("to") || null,
     data: params.get("links") === "data",
+    review: params.get("review") === "1",
   };
 }
 
@@ -58,6 +64,7 @@ function hashOf(view: Partial<View>): string {
   if (view.trace) params.set("trace", view.trace);
   if (view.trace && view.to) params.set("to", view.to);
   if (view.data) params.set("links", "data");
+  if (view.review) params.set("review", "1");
   const text = params.toString();
   return text ? `#${text}` : "";
 }
@@ -172,9 +179,21 @@ export function App() {
 
   const navigate = useCallback((patch: Partial<View>, replace = false) => {
     const previous = viewRef.current;
-    // A new trace, or none, ends the route.
-    const next: View = { ...previous, ...("trace" in patch ? { to: null } : {}), ...patch };
-    const moved = next.c !== previous.c || next.in !== previous.in || next.trace !== previous.trace || next.to !== previous.to || next.data !== previous.data;
+    // A new trace, or none, ends the route. Choosing a fact or a folder leaves the knowledge view.
+    const leaves = "in" in patch || "trace" in patch || "at" in patch;
+    const next: View = {
+      ...previous,
+      ...("trace" in patch ? { to: null } : {}),
+      ...(leaves && !("review" in patch) ? { review: false } : {}),
+      ...patch,
+    };
+    const moved =
+      next.c !== previous.c ||
+      next.in !== previous.in ||
+      next.trace !== previous.trace ||
+      next.to !== previous.to ||
+      next.data !== previous.data ||
+      next.review !== previous.review;
     const url = `${location.pathname}${location.search}${hashOf(next)}`;
     if (replace || !moved) history.replaceState(null, "", url);
     else history.pushState(null, "", url);
@@ -258,6 +277,53 @@ export function App() {
     document.title = view.in ? `${view.in} · Synapse` : "Synapse";
   }, [view.in]);
 
+  // Records are read once per checkout and state of the code, and again after every write and when the
+  // page is shown again. The shared files are read by the service on each read, so nothing is watched.
+  // ponytail: every read returns all records of the checkout. Upgrade path: ask only for the records of the selected fact.
+  const currentId = current?.id ?? null;
+  const [knowledgeTick, setKnowledgeTick] = useState(0);
+  const bump = useCallback(() => setKnowledgeTick((count) => count + 1), []);
+  const [knowledge, setKnowledge] = useState<{ c: string; data: Knowledge } | null>(null);
+  const [knowledgeError, setKnowledgeError] = useState<string | null>(null);
+  const knowledgeButton = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (currentId === null) return;
+    const controller = new AbortController();
+    get<Knowledge>("knowledge", { path: root, workspace }, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setKnowledge({ c: currentId, data });
+        setKnowledgeError(null);
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) setKnowledgeError(errorText(error));
+      });
+    return () => controller.abort();
+  }, [currentId, root, workspace, snapshot, knowledgeTick]);
+
+  useEffect(() => {
+    const onVisible = () => {
+      if (!document.hidden) bump();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [bump]);
+
+  const data = useMemo(() => (knowledge && knowledge.c === currentId ? knowledge.data : null), [knowledge, currentId]);
+  const records = data?.records ?? NONE;
+  const incoming = data?.incoming ?? NONE;
+  const invalid = data?.invalid ?? NONE;
+  const toReview = incoming.length + invalid.length;
+
+  const ctx: Ctx = {
+    root,
+    workspace,
+    onChanged: bump,
+    onNotice: setNotice,
+    onGo: (file, key) => navigate({ in: file, trace: null, at: key }),
+  };
+
   const mapKey = current && !view.trace ? JSON.stringify([current.id, root, workspace, view.in, view.data, snapshot, reloads]) : null;
   const [mapData, setMapData] = useState<MapData | null>(null);
   const [mapError, setMapError] = useState<string | null>(null);
@@ -276,7 +342,7 @@ export function App() {
         if (body.within !== within) {
           // A folder that holds one folder is shown as the folder inside it. Going up keeps climbing.
           const climb = climbing.current && within !== "" && body.within.startsWith(`${within}/`);
-          navigate({ in: climb ? parentOf(within) : body.within }, true);
+          navigate({ in: climb ? parentOf(within) : body.within, review: viewRef.current.review }, true);
         } else {
           climbing.current = false;
         }
@@ -284,7 +350,7 @@ export function App() {
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
         if (error instanceof ApiError && error.status === 404 && within !== "") {
-          navigate({ in: "", at: null }, true);
+          navigate({ in: "", at: null, review: viewRef.current.review }, true);
         } else if (error instanceof ApiError && (error.status === 409 || error.status === 410)) {
           if (reloading.current) setMapError(errorText(error));
           else reload();
@@ -395,9 +461,9 @@ export function App() {
     }
   };
 
-  // Notes and gaps of the selected fact come from a shallow explore of it.
+  // The gaps of the selected fact come from a shallow explore of it. Its records come from the knowledge.
   const factKey = selectedFact ? view.at : null;
-  const [facts, setFacts] = useState<{ key: string; notes: Note[]; gaps: Gap[] } | null>(null);
+  const [facts, setFacts] = useState<{ key: string; gaps: Gap[] } | null>(null);
 
   useEffect(() => {
     if (!factKey || !root) return;
@@ -405,11 +471,7 @@ export function App() {
     get<Answer>("explore", { path: root, workspace, q: factKey, budget: 2000, depth: 1 }, controller.signal)
       .then((answer) => {
         if (controller.signal.aborted) return;
-        setFacts({
-          key: factKey,
-          notes: (answer.notes ?? []).filter((note) => note.from === 0),
-          gaps: (answer.gaps ?? []).filter((gap) => gap.from === 0),
-        });
+        setFacts({ key: factKey, gaps: (answer.gaps ?? []).filter((gap) => gap.from === 0) });
       })
       .catch(() => undefined); // The panel shows the source without them.
     return () => controller.abort();
@@ -432,7 +494,8 @@ export function App() {
         blocks: blocks ? blocks.blocks : null,
         sourceError: blocks?.error ?? null,
         more: Boolean(blocks?.more),
-        notes: info?.notes ?? [],
+        records: records.filter((record) => record.about.some((about) => about.key === view.at)),
+        features: records.filter((record) => record.kind === "feature"),
         gaps: info?.gaps ?? [],
         tracing: content.tracing,
         subject: view.trace === view.at && !view.to,
@@ -441,7 +504,7 @@ export function App() {
     const place = content.places.get(view.at);
     if (place) return { type: "place", id: view.at, kind: place.kind, group: place.group };
     return null;
-  }, [failedOpen, current, view.at, view.trace, view.to, content, source, facts]);
+  }, [failedOpen, current, view.at, view.trace, view.to, content, source, facts, records]);
 
   const closeDetail = useCallback(() => {
     const previous = viewRef.current;
@@ -449,6 +512,17 @@ export function App() {
     navigate({ at: null }, true);
     if (previous.at) focusOn(previous.at);
   }, [failedOpen, navigate, focusOn]);
+
+  const openReview = useCallback(() => {
+    navigate({ review: true, at: null });
+    bump();
+  }, [navigate, bump]);
+
+  // Escape closes the view and gives the focus back to the button that opened it.
+  const closeReview = useCallback(() => {
+    navigate({ review: false });
+    knowledgeButton.current?.focus();
+  }, [navigate]);
 
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
@@ -461,12 +535,13 @@ export function App() {
       } else if (event.key === "f") {
         setFitSignal((count) => count + 1);
       } else if (event.key === "Escape") {
-        closeDetail();
+        if (viewRef.current.review) closeReview();
+        else closeDetail();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [closeDetail]);
+  }, [closeDetail, closeReview]);
 
   const onSelectRow = (row: Row) => navigate({ at: row.key }, true);
 
@@ -695,6 +770,9 @@ export function App() {
               )}
               {found && hits.length === 0 && <p className="absolute top-full right-0 left-0 z-[5] m-0 mt-1.5 rounded-xl bg-panel px-3 py-2.5 text-muted shadow-[0_8px_32px_rgba(18,21,30,0.18)]">{found.note}</p>}
             </div>
+            <button ref={knowledgeButton} type="button" className="secondary w-full aria-pressed:border-ink aria-pressed:bg-tint" aria-pressed={view.review} onClick={() => (view.review ? closeReview() : openReview())}>
+              Knowledge{toReview > 0 ? ` · ${toReview} to review` : ""}
+            </button>
             {routeFrom !== null && (
               <div className={`${NOTICE} flex items-center justify-between gap-3`}>
                 <span className="min-w-0 [overflow-wrap:anywhere]">Route from {shortName(routeFrom)}. Search for its end.</span>
@@ -704,6 +782,7 @@ export function App() {
               </div>
             )}
             {problem && <p className={NOTICE} role="alert">{problem}</p>}
+            {knowledgeError && <p className={NOTICE} role="alert">{knowledgeError}</p>}
             {current.index?.state === "indexing" && (
               <div className={`${NOTICE} grid gap-1.5`}>
                 <span>
@@ -766,13 +845,22 @@ export function App() {
               />
             )}
           </div>
-          <div className="relative min-h-0 min-w-0 overflow-hidden [grid-area:map]">
-            <MapView model={content?.model ?? null} selected={view.at} fitSignal={fitSignal} data={view.data} onData={(data) => navigate({ data })} onPick={onPick} />
-          </div>
+          {!view.review && (
+            <div className="relative min-h-0 min-w-0 overflow-hidden [grid-area:map]">
+              <MapView model={content?.model ?? null} selected={view.at} fitSignal={fitSignal} data={view.data} onData={(data) => navigate({ data })} onPick={onPick} />
+            </div>
+          )}
+          {view.review &&
+            (data ? (
+              <KnowledgeView records={records} incoming={incoming} invalid={invalid} ctx={ctx} close={closeReview} />
+            ) : (
+              <p className="m-0 p-5 text-muted [grid-area:map]">{knowledgeError ?? "Loading knowledge."}</p>
+            ))}
           {detail && (
             <aside className={DETAIL} aria-label="Details">
               <DetailPanel
                 detail={detail}
+                ctx={ctx}
                 onClose={closeDetail}
                 onOpen={() => {
                   if (detail.type === "place") {

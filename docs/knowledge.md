@@ -6,6 +6,8 @@ Records belong to one checkout in the state directory, so another worktree does 
 
 ## Write and change
 
+The explorer does the same from the detail panel of a fact and its Knowledge view; see [explorer](explorer.md#notes-features-and-the-knowledge-view).
+
 ```sh
 synapse knowledge                                  # every record: id, kind, stale or current, title or text
 synapse knowledge note "Retries are missing here" --about ts:api/client#post
